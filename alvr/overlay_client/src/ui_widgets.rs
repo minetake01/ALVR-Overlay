@@ -390,9 +390,14 @@ pub enum KeyboardAction {
     VirtualKey(u16),
     ShortcutCopy,
     ShortcutPaste,
+    /// Win+Shift+S (Snipping Tool region capture).
+    ShortcutScreenshot,
     ToggleShift,
     ToggleCtrl,
     ToggleAlt,
+    /// Sticky Windows key: tap arms it for the next key (Win+X chords); double tap sends a bare
+    /// Win press (Start menu); press-and-hold sends a real held-down Win key.
+    ToggleWin,
     ToggleNumpad,
     ToggleVoice,
     ToggleMoveLock,
@@ -1695,7 +1700,7 @@ fn build_compact_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
             keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
 
             keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::mod_key(1.25, 5, 1.25, "Win", 0x5B));
+            keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
             keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
             keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
             keys.push(KeySpec::act(10.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
@@ -1740,7 +1745,7 @@ fn build_compact_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
             keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
 
             keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::mod_key(1.25, 5, 1.0, "Win", 0x5B));
+            keys.push(KeySpec::act(1.25, 5, 1.0, "Win", None, KeyboardAction::ToggleWin));
             keys.push(KeySpec::act(2.25, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
             keys.push(KeySpec::mod_key(3.25, 5, 1.25, "無変換", 0x1D));
             keys.push(KeySpec::alpha(4.5, 5, 4.0, "Space", 0x20));
@@ -1792,11 +1797,11 @@ fn build_full_size_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
             keys.push(KeySpec::act(12.25, 4, 2.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
 
             keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::mod_key(1.25, 5, 1.25, "Win", 0x5B));
+            keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
             keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
             keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
             keys.push(KeySpec::act(10.0, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::mod_key(11.25, 5, 1.25, "Win", 0x5C));
+            keys.push(KeySpec::act(11.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
             keys.push(KeySpec::mod_key(12.5, 5, 1.25, "Menu", 0x5D));
             keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
         }
@@ -1829,7 +1834,7 @@ fn build_full_size_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
             keys.push(KeySpec::act(13.25, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
 
             keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::mod_key(1.25, 5, 1.25, "Win", 0x5B));
+            keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
             keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
             keys.push(KeySpec::mod_key(3.75, 5, 1.25, "無変換", 0x1D));
             keys.push(KeySpec::alpha(5.0, 5, 4.25, "Space", 0x20));
@@ -1916,6 +1921,7 @@ pub fn build_keyboard_buttons(
     shift_locked: bool,
     ctrl: bool,
     alt: bool,
+    win: bool,
     move_locked: bool,
     numpad_open: bool,
     voice_status: &VoiceStatus,
@@ -1945,7 +1951,9 @@ pub fn build_keyboard_buttons(
     let paste_x0 = paste_x1 - btn_w;
     let copy_x1 = paste_x0 - gap;
     let copy_x0 = copy_x1 - btn_w;
-    let voice_x1 = copy_x0 - 0.010;
+    let shot_x1 = copy_x0 - gap;
+    let shot_x0 = shot_x1 - btn_w;
+    let voice_x1 = shot_x0 - 0.010;
 
     let (voice_label, voice_style) = voice_button_appearance(voice_status);
     buttons.push(UiButton {
@@ -1959,6 +1967,12 @@ pub fn build_keyboard_buttons(
         action: KeyboardAction::ToggleVoice,
     });
 
+    buttons.push(UiButton::icon_btn(
+        [shot_x0, bar_y0, shot_x1, bar_y1],
+        IconKind::Screenshot,
+        ButtonStyle::Normal,
+        KeyboardAction::ShortcutScreenshot,
+    ));
     buttons.push(UiButton::icon_btn(
         [copy_x0, bar_y0, copy_x1, bar_y1],
         IconKind::Copy,
@@ -2029,6 +2043,8 @@ pub fn build_keyboard_buttons(
             KeyboardAction::ToggleShift if shift => ButtonStyle::Active,
             KeyboardAction::ToggleCtrl if ctrl => ButtonStyle::Active,
             KeyboardAction::ToggleAlt if alt => ButtonStyle::Active,
+            KeyboardAction::ToggleWin if win => ButtonStyle::Active,
+            KeyboardAction::ToggleWin if win => ButtonStyle::Active,
             KeyboardAction::VirtualKey(0x0D) => ButtonStyle::KeyPrimary,
             _ if spec.is_alpha => ButtonStyle::KeyAlpha,
             _ => ButtonStyle::KeyMod,
@@ -3449,6 +3465,7 @@ mod tests {
                 let btns = build_keyboard_buttons(
                     mode,
                     layout,
+                    false,
                     false,
                     false,
                     false,

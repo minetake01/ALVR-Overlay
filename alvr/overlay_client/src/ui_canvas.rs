@@ -78,6 +78,7 @@ pub enum IconKind {
     CornerDownLeft,
     Shift,
     Eye,
+    Screenshot,
 }
 
 static FONT_REGULAR: OnceLock<FontRef<'static>> = OnceLock::new();
@@ -891,6 +892,15 @@ impl UiCanvas {
                     (2.5, 12.0),
                 ]);
                 p.stroke_circle(12.0, 12.0, 3.0);
+            }
+            IconKind::Screenshot => {
+                // Lucide "scan": four capture-region corner brackets + a crosshair dot
+                p.polyline(&[(3.0, 8.0), (3.0, 3.0), (8.0, 3.0)]);
+                p.polyline(&[(16.0, 3.0), (21.0, 3.0), (21.0, 8.0)]);
+                p.polyline(&[(21.0, 16.0), (21.0, 21.0), (16.0, 21.0)]);
+                p.polyline(&[(8.0, 21.0), (3.0, 21.0), (3.0, 16.0)]);
+                p.line(8.0, 12.0, 16.0, 12.0);
+                p.line(12.0, 8.0, 12.0, 16.0);
             }
         }
     }

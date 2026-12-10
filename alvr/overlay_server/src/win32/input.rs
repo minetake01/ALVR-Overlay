@@ -20,7 +20,11 @@ const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
 const WHEEL_DELTA: f32 = 120.0;
 
-pub struct Win32InputInjector;
+/// Injects OS mouse/keyboard input via `SendInput`. Keys currently held down (e.g. a held Win key)
+/// are tracked so they are released when the overlay session ends instead of sticking on the host.
+pub struct Win32InputInjector {
+    held_keys: Vec<u16>,
+}
 
 impl Default for Win32InputInjector {
     fn default() -> Self {
@@ -30,7 +34,41 @@ impl Default for Win32InputInjector {
 
 impl Win32InputInjector {
     pub fn new() -> Self {
-        Self
+        Self {
+            held_keys: Vec::new(),
+        }
+    }
+}
+
+impl Drop for Win32InputInjector {
+    fn drop(&mut self) {
+        for vk in std::mem::take(&mut self.held_keys).into_iter().rev() {
+            send_inputs(&[vk_input(vk, false)]);
+        }
+    }
+}
+
+fn vk_input(vk: u16, pressed: bool) -> INPUT {
+    let mut flags = if pressed {
+        KEYBD_EVENT_FLAGS(0)
+    } else {
+        KEYEVENTF_KEYUP
+    };
+    if is_extended_vk(vk) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
     }
 }
 
@@ -216,28 +254,14 @@ impl InputInjector for Win32InputInjector {
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()> {
         match event {
             OverlayKeyEvent::VirtualKey { vk, pressed } => {
-                let mut flags = if pressed {
-                    KEYBD_EVENT_FLAGS(0)
+                if pressed {
+                    if !self.held_keys.contains(&vk) {
+                        self.held_keys.push(vk);
+                    }
                 } else {
-                    KEYEVENTF_KEYUP
-                };
-                if is_extended_vk(vk) {
-                    flags |= KEYEVENTF_EXTENDEDKEY;
+                    self.held_keys.retain(|&k| k != vk);
                 }
-                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
-                let input = INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(vk),
-                            wScan: scan,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                };
-                send_inputs(&[input]);
+                send_inputs(&[vk_input(vk, pressed)]);
             }
             OverlayKeyEvent::UnicodeChar(ch) => {
                 let mut utf16 = [0u16; 2];

@@ -64,6 +64,9 @@ const SLIDER_DETENT_STEPS: f32 = 20.0;
 /// Press-and-hold on a virtual key: delay before auto-repeat starts, then repeat interval.
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(450);
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
+/// Holding the Win key this long sends a real held-down VK_LWIN until the pointer is released.
+const WIN_HOLD_THRESHOLD: Duration = Duration::from_millis(450);
+const VK_LWIN: u16 = 0x5B;
 
 // Optical Slate physical proportions (compact wrist watch, slim control rail, crisp popovers)
 const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
@@ -389,6 +392,15 @@ struct KeyRepeatState {
     next_at: Instant,
 }
 
+/// Press-and-hold tracking for the Win key button.
+#[derive(Clone, Copy, Debug)]
+struct WinHoldState {
+    hand_idx: usize,
+    pressed_at: Instant,
+    /// `true` once VK_LWIN key-down has been sent to the host (hold threshold reached).
+    down_sent: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct ToolbarPlacement {
     panel_id: OverlayId,
@@ -467,6 +479,11 @@ pub struct OverlayManager {
     last_shift_tap_time: Option<Instant>,
     kb_ctrl: bool,
     kb_alt: bool,
+    /// One-shot Windows modifier armed by tapping the Win key.
+    kb_win: bool,
+    last_win_tap_time: Option<Instant>,
+    /// Hand currently holding the Win key down (press-and-hold sends a real held VK_LWIN).
+    win_hold: Option<WinHoldState>,
     last_sent_volume: f32,
 
     // Cached button layouts + O(1) incremental hover pixel caches (zero alloc on 216Hz raycast)
@@ -619,6 +636,9 @@ impl OverlayManager {
             last_shift_tap_time: None,
             kb_ctrl: false,
             kb_alt: false,
+            kb_win: false,
+            last_win_tap_time: None,
+            win_hold: None,
             last_sent_volume: -1.0,
             cached_kb_sig: 0,
             cached_kb_buttons: Vec::new(),
@@ -769,6 +789,7 @@ impl OverlayManager {
             self.kb_shift_locked as u64,
             self.kb_ctrl as u64,
             self.kb_alt as u64,
+            self.win_indicator() as u64,
             self.keyboard_move_locked as u64,
             self.numpad_open as u64,
             self.voice_status_hash(),
@@ -786,6 +807,7 @@ impl OverlayManager {
                 self.kb_shift_locked,
                 self.kb_ctrl,
                 self.kb_alt,
+                self.win_indicator(),
                 self.keyboard_move_locked,
                 self.numpad_open,
                 &self.voice_status,
@@ -1127,6 +1149,7 @@ impl OverlayManager {
         } else {
             self.grab = None;
             self.active_ui_slider = [None; 2];
+            self.release_held_keys();
             self.close_panel_popovers();
             if self.prefs.keyboard_auto_hide {
                 if self.keyboard_open {
@@ -1708,6 +1731,8 @@ impl OverlayManager {
             // Key auto-repeat only survives while the pointer stays held; the UI handler re-arms
             // it each frame as long as the same key button is still under the ray.
             self.key_repeat_carry[hand_idx] = self.key_repeat[hand_idx].take().filter(|_| primary_now);
+            // Win key press-and-hold runs independently of hover so a held Win is always released.
+            self.update_win_hold(now, hand_idx, primary_now);
             let primary_just_pressed = primary_now && !self.prev_primary[hand_idx];
             let secondary_now = hand.secondary_click;
             let press_t = if self.prefs.reduced_motion {
@@ -2472,7 +2497,12 @@ impl OverlayManager {
                     held,
                 );
                 if clicked {
-                    let cue = self.execute_keyboard_action(action, head_pose);
+                    let cue = if action == KeyboardAction::ToggleWin {
+                        // Tap vs. hold is decided on release / after the hold threshold.
+                        self.begin_win_press(now, hand_idx)
+                    } else {
+                        self.execute_keyboard_action(action, head_pose)
+                    };
                     self.emit_feedback(cue, Some(side));
                 }
                 Some(idx)
@@ -2638,6 +2668,7 @@ impl OverlayManager {
                 self.kb_shift_locked,
                 self.kb_ctrl,
                 self.kb_alt,
+                self.win_indicator(),
                 self.keyboard_move_locked,
                 self.numpad_open,
                 &self.voice_status,
@@ -3244,9 +3275,85 @@ impl OverlayManager {
         self.key_repeat[hand_idx] = Some(state);
     }
 
+    fn push_vk(&mut self, vk: u16, pressed: bool) {
+        self.pending_packets
+            .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey { vk, pressed }));
+    }
+
+    /// Win key highlighted: armed one-shot, or physically held down.
+    fn win_indicator(&self) -> bool {
+        self.kb_win || self.win_hold.is_some_and(|h| h.down_sent)
+    }
+
+    /// Win key button pressed (trigger down). Double tap fires a bare Win press (Start menu);
+    /// otherwise the tap/hold decision is deferred to `update_win_hold`.
+    fn begin_win_press(&mut self, now: Instant, hand_idx: usize) -> UiFeedbackCue {
+        if self.win_hold.is_some() {
+            return UiFeedbackCue::Click;
+        }
+        if self.kb_win
+            && self
+                .last_win_tap_time
+                .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_TAP_WINDOW)
+        {
+            self.kb_win = false;
+            self.last_win_tap_time = None;
+            self.push_vk(VK_LWIN, true);
+            self.push_vk(VK_LWIN, false);
+            return UiFeedbackCue::KeyPress;
+        }
+        self.win_hold = Some(WinHoldState {
+            hand_idx,
+            pressed_at: now,
+            down_sent: false,
+        });
+        UiFeedbackCue::Click
+    }
+
+    /// Per-frame Win hold tracking: after `WIN_HOLD_THRESHOLD` a real VK_LWIN key-down is sent and
+    /// released when the trigger is let go. A short press toggles the one-shot Win modifier.
+    fn update_win_hold(&mut self, now: Instant, hand_idx: usize, primary_now: bool) {
+        let Some(mut hold) = self.win_hold else {
+            return;
+        };
+        if hold.hand_idx != hand_idx {
+            return;
+        }
+        if primary_now {
+            if !hold.down_sent && now.saturating_duration_since(hold.pressed_at) >= WIN_HOLD_THRESHOLD {
+                hold.down_sent = true;
+                self.kb_win = false;
+                self.push_vk(VK_LWIN, true);
+            }
+            self.win_hold = Some(hold);
+            return;
+        }
+        self.win_hold = None;
+        if hold.down_sent {
+            self.push_vk(VK_LWIN, false);
+        } else {
+            self.kb_win = !self.kb_win;
+            self.last_win_tap_time = self.kb_win.then_some(now);
+        }
+    }
+
+    /// Releases any held/armed modifiers on the host (keyboard closed, overlay hidden, disconnect).
+    fn release_held_keys(&mut self) {
+        if self.win_hold.take().is_some_and(|h| h.down_sent) {
+            self.push_vk(VK_LWIN, false);
+        }
+        self.kb_win = false;
+        self.last_win_tap_time = None;
+    }
+
     fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) -> UiFeedbackCue {
         match action {
             KeyboardAction::VirtualKey(vk) => {
+                // While Win is physically held, keys are sent bare (Win is already down on host).
+                let win_oneshot = self.kb_win && !self.win_hold.is_some_and(|h| h.down_sent);
+                if win_oneshot {
+                    self.push_vk(VK_LWIN, true);
+                }
                 if self.kb_ctrl {
                     self.pending_packets
                         .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
@@ -3306,7 +3413,35 @@ impl OverlayManager {
                         }));
                     self.kb_ctrl = false;
                 }
+                if win_oneshot {
+                    self.push_vk(VK_LWIN, false);
+                    self.kb_win = false;
+                    self.last_win_tap_time = None;
+                }
                 UiFeedbackCue::KeyPress
+            }
+            KeyboardAction::ShortcutScreenshot => {
+                for (vk, pressed) in [
+                    (VK_LWIN, true),
+                    (0x10, true),
+                    (b'S' as u16, true),
+                    (b'S' as u16, false),
+                    (0x10, false),
+                    (VK_LWIN, false),
+                ] {
+                    self.push_vk(vk, pressed);
+                }
+                UiFeedbackCue::KeyPress
+            }
+            KeyboardAction::ToggleWin => {
+                // Direct (non-pointer) activation: plain one-shot toggle.
+                self.kb_win = !self.kb_win;
+                self.last_win_tap_time = None;
+                if self.kb_win {
+                    UiFeedbackCue::ToggleOn
+                } else {
+                    UiFeedbackCue::ToggleOff
+                }
             }
             KeyboardAction::ShortcutCopy => {
                 for (vk, pressed) in [
@@ -3400,6 +3535,7 @@ impl OverlayManager {
                 }
             }
             KeyboardAction::Close => {
+                self.release_held_keys();
                 self.keyboard_open = false;
                 UiFeedbackCue::Close
             }
@@ -3467,6 +3603,9 @@ impl OverlayManager {
     fn toggle_keyboard(&mut self, head_pose: Pose) {
         self.keyboard_open = !self.keyboard_open;
         self.keyboard_hidden_by_toggle = false;
+        if !self.keyboard_open {
+            self.release_held_keys();
+        }
         if self.keyboard_open {
             let mut base =
                 spawn_pose_in_front_of_head(head_pose, 0.80, self.prefs.orientation_mode);
@@ -4578,6 +4717,7 @@ mod tests {
             false,
             false,
             false,
+            false,
             &VoiceStatus::Disabled,
         );
         let mut cache = SurfacePixelCache::default();
@@ -4648,6 +4788,7 @@ mod tests {
         let jis_btns = build_keyboard_buttons(
             KeyboardMode::Compact,
             KeyboardLayout::Jis,
+            false,
             false,
             false,
             false,
@@ -5616,6 +5757,103 @@ mod tests {
         // Tap while locked: released.
         mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
         assert!(!mgr.kb_shift && !mgr.kb_shift_locked);
+    }
+
+    fn key_events(mgr: &OverlayManager) -> Vec<(u16, bool)> {
+        mgr.pending_packets
+            .iter()
+            .filter_map(|p| match p {
+                OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey { vk, pressed }) => {
+                    Some((*vk, *pressed))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn win_tap_chords_next_key_and_screenshot_shortcut() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let t0 = Instant::now();
+
+        // Short tap arms Win (decided on release), next key is sent as Win+Shift+S.
+        mgr.begin_win_press(t0, 1);
+        mgr.update_win_hold(t0 + Duration::from_millis(80), 1, false);
+        assert!(mgr.kb_win && mgr.win_indicator());
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        mgr.pending_packets.clear();
+        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(b'S' as u16), head);
+        assert_eq!(
+            key_events(&mgr),
+            vec![
+                (VK_LWIN, true),
+                (0x10, true),
+                (0x53, true),
+                (0x53, false),
+                (0x10, false),
+                (VK_LWIN, false),
+            ]
+        );
+        assert!(!mgr.kb_win && !mgr.kb_shift);
+
+        // One-tap screenshot button sends the identical chord.
+        let chord = key_events(&mgr);
+        mgr.pending_packets.clear();
+        mgr.execute_keyboard_action(KeyboardAction::ShortcutScreenshot, head);
+        assert_eq!(key_events(&mgr), chord);
+    }
+
+    #[test]
+    fn win_double_tap_sends_bare_win_press() {
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let t0 = Instant::now();
+        mgr.begin_win_press(t0, 1);
+        mgr.update_win_hold(t0 + Duration::from_millis(60), 1, false);
+        mgr.pending_packets.clear();
+        mgr.begin_win_press(t0 + Duration::from_millis(200), 1);
+        assert_eq!(key_events(&mgr), vec![(VK_LWIN, true), (VK_LWIN, false)]);
+        assert!(!mgr.kb_win && mgr.win_hold.is_none());
+    }
+
+    #[test]
+    fn win_press_and_hold_sends_real_held_key_until_release() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let t0 = Instant::now();
+        mgr.begin_win_press(t0, 1);
+        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD / 2, 1, true);
+        assert!(key_events(&mgr).is_empty(), "no key-down before hold threshold");
+        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD, 1, true);
+        assert_eq!(key_events(&mgr), vec![(VK_LWIN, true)]);
+        assert!(mgr.win_indicator());
+
+        // Other hand types while Win is held: key is sent bare (Win already down on host).
+        mgr.pending_packets.clear();
+        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(b'D' as u16), head);
+        assert_eq!(key_events(&mgr), vec![(0x44, true), (0x44, false)]);
+        // The holding hand's state is untouched by the other hand's frame.
+        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD * 2, 0, false);
+        assert!(mgr.win_hold.is_some());
+
+        mgr.pending_packets.clear();
+        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD * 3, 1, false);
+        assert_eq!(key_events(&mgr), vec![(VK_LWIN, false)]);
+        assert!(!mgr.kb_win && !mgr.win_indicator());
+
+        // Closing the keyboard mid-hold releases Win on the host.
+        mgr.begin_win_press(t0 + WIN_HOLD_THRESHOLD * 4, 1);
+        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD * 6, 1, true);
+        mgr.pending_packets.clear();
+        mgr.execute_keyboard_action(KeyboardAction::Close, head);
+        assert_eq!(key_events(&mgr), vec![(VK_LWIN, false)]);
+        assert!(mgr.win_hold.is_none());
     }
 
     #[test]
