@@ -1,6 +1,7 @@
 use crate::{
     geometry::CYLINDER_MAX_ANGLE_RAD,
     ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas},
+    virtual_keys::ModifierIndicator,
 };
 use alvr_common::glam::{UVec2, Vec2};
 pub use alvr_overlay_protocol::{
@@ -1913,15 +1914,27 @@ fn voice_button_appearance(status: &VoiceStatus) -> (String, ButtonStyle) {
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+/// Host-side state of each VR keyboard modifier key, for key highlighting.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ModifierIndicators {
+    pub shift: ModifierIndicator,
+    pub ctrl: ModifierIndicator,
+    pub alt: ModifierIndicator,
+    pub win: ModifierIndicator,
+}
+
+fn modifier_style(ind: ModifierIndicator) -> ButtonStyle {
+    match ind {
+        ModifierIndicator::Off => ButtonStyle::KeyMod,
+        ModifierIndicator::Active => ButtonStyle::Active,
+        ModifierIndicator::Locked => ButtonStyle::WarmActive,
+    }
+}
+
 pub fn build_keyboard_buttons(
     mode: KeyboardMode,
     layout: KeyboardLayout,
-    shift: bool,
-    shift_locked: bool,
-    ctrl: bool,
-    alt: bool,
-    win: bool,
+    mods: ModifierIndicators,
     move_locked: bool,
     numpad_open: bool,
     voice_status: &VoiceStatus,
@@ -2039,18 +2052,16 @@ pub fn build_keyboard_buttons(
         let y1 = y0 + row_h + (spec.h_rows.saturating_sub(1) as f32) * row_step;
 
         let style = match spec.action {
-            KeyboardAction::ToggleShift if shift_locked => ButtonStyle::WarmActive,
-            KeyboardAction::ToggleShift if shift => ButtonStyle::Active,
-            KeyboardAction::ToggleCtrl if ctrl => ButtonStyle::Active,
-            KeyboardAction::ToggleAlt if alt => ButtonStyle::Active,
-            KeyboardAction::ToggleWin if win => ButtonStyle::Active,
-            KeyboardAction::ToggleWin if win => ButtonStyle::Active,
+            KeyboardAction::ToggleShift => modifier_style(mods.shift),
+            KeyboardAction::ToggleCtrl => modifier_style(mods.ctrl),
+            KeyboardAction::ToggleAlt => modifier_style(mods.alt),
+            KeyboardAction::ToggleWin => modifier_style(mods.win),
             KeyboardAction::VirtualKey(0x0D) => ButtonStyle::KeyPrimary,
             _ if spec.is_alpha => ButtonStyle::KeyAlpha,
             _ => ButtonStyle::KeyMod,
         };
 
-        let display_label = if shift {
+        let display_label = if mods.shift != ModifierIndicator::Off {
             if let Some(sl) = spec.shift_label {
                 sl.to_owned()
             } else {
@@ -3465,11 +3476,7 @@ mod tests {
                 let btns = build_keyboard_buttons(
                     mode,
                     layout,
-                    false,
-                    false,
-                    false,
-                    false,
-                    false,
+                    ModifierIndicators::default(),
                     false,
                     false,
                     &VoiceStatus::Disabled,

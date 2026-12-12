@@ -27,6 +27,7 @@ use crate::{
         render_notification, render_numpad, render_panel_settings, render_source_picker,
         render_toolbar, render_wrist_menu, render_wrist_watch, slider_fraction_from_rect,
     },
+    virtual_keys::{KeySlot, Modifier, VirtualKeyboard},
 };
 use serde::Serialize;
 use alvr_common::{
@@ -61,12 +62,10 @@ const PINCH_PRESS_THRESHOLD_M: f32 = 0.022;
 const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
 const HOVER_FEEDBACK_COOLDOWN: Duration = Duration::from_millis(30);
 const SLIDER_DETENT_STEPS: f32 = 20.0;
-/// Press-and-hold on a virtual key: delay before auto-repeat starts, then repeat interval.
-const KEY_REPEAT_DELAY: Duration = Duration::from_millis(450);
-const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
-/// Holding the Win key this long sends a real held-down VK_LWIN until the pointer is released.
-const WIN_HOLD_THRESHOLD: Duration = Duration::from_millis(450);
 const VK_LWIN: u16 = 0x5B;
+/// `KeySlot::surface` tags for physical-key tracking.
+const KEY_SURFACE_KEYBOARD: u8 = 0;
+const KEY_SURFACE_NUMPAD: u8 = 1;
 
 // Optical Slate physical proportions (compact wrist watch, slim control rail, crisp popovers)
 const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
@@ -127,6 +126,16 @@ pub struct RenderOverlayPanel {
     pub hovered: bool,
     /// Distance from head used for back-to-front OpenXR painter's-algorithm submission.
     pub sort_depth: f32,
+}
+
+fn keyboard_modifier(action: &KeyboardAction) -> Option<Modifier> {
+    match action {
+        KeyboardAction::ToggleShift => Some(Modifier::Shift),
+        KeyboardAction::ToggleCtrl => Some(Modifier::Ctrl),
+        KeyboardAction::ToggleAlt => Some(Modifier::Alt),
+        KeyboardAction::ToggleWin => Some(Modifier::Win),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -383,24 +392,6 @@ struct ActiveUiSlider {
     target: ActiveSliderTarget,
 }
 
-/// Auto-repeat state for a virtual key button that is being held down by a pointer.
-#[derive(Clone, Copy, Debug)]
-struct KeyRepeatState {
-    surface: UiSurfaceKind,
-    button_idx: usize,
-    vk: u16,
-    next_at: Instant,
-}
-
-/// Press-and-hold tracking for the Win key button.
-#[derive(Clone, Copy, Debug)]
-struct WinHoldState {
-    hand_idx: usize,
-    pressed_at: Instant,
-    /// `true` once VK_LWIN key-down has been sent to the host (hold threshold reached).
-    down_sent: bool,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct ToolbarPlacement {
     panel_id: OverlayId,
@@ -473,17 +464,8 @@ pub struct OverlayManager {
     numpad_hidden_by_toggle: bool,
     numpad_pose: Pose,
     numpad_move_locked: bool,
-    kb_shift: bool,
-    /// Shift stays held across key presses (engaged by double-tapping Shift).
-    kb_shift_locked: bool,
-    last_shift_tap_time: Option<Instant>,
-    kb_ctrl: bool,
-    kb_alt: bool,
-    /// One-shot Windows modifier armed by tapping the Win key.
-    kb_win: bool,
-    last_win_tap_time: Option<Instant>,
-    /// Hand currently holding the Win key down (press-and-hold sends a real held VK_LWIN).
-    win_hold: Option<WinHoldState>,
+    /// Physical-keyboard-like key/modifier state mirrored onto the host (VR keyboard + numpad).
+    vkeys: VirtualKeyboard,
     last_sent_volume: f32,
 
     // Cached button layouts + O(1) incremental hover pixel caches (zero alloc on 216Hz raycast)
@@ -522,10 +504,6 @@ pub struct OverlayManager {
     hand_pinching: [bool; 2],
     grab: Option<GrabState>,
     active_ui_slider: [Option<ActiveUiSlider>; 2],
-    /// Key currently held per hand (auto-repeat); re-armed every frame while still hovered+held.
-    key_repeat: [Option<KeyRepeatState>; 2],
-    /// `key_repeat` carried over from the previous frame, consumed by `handle_ui_interaction`.
-    key_repeat_carry: [Option<KeyRepeatState>; 2],
     active_lasers: [Option<LaserVisual>; 2],
     hovered_panel: [Option<(OverlayId, HitResult)>; 2],
     pending_packets: Vec<OverlayClientPacket>,
@@ -631,14 +609,7 @@ impl OverlayManager {
             numpad_hidden_by_toggle: false,
             numpad_pose: Pose::IDENTITY,
             numpad_move_locked: false,
-            kb_shift: false,
-            kb_shift_locked: false,
-            last_shift_tap_time: None,
-            kb_ctrl: false,
-            kb_alt: false,
-            kb_win: false,
-            last_win_tap_time: None,
-            win_hold: None,
+            vkeys: VirtualKeyboard::new(),
             last_sent_volume: -1.0,
             cached_kb_sig: 0,
             cached_kb_buttons: Vec::new(),
@@ -669,8 +640,6 @@ impl OverlayManager {
             hand_pinching: [false; 2],
             grab: None,
             active_ui_slider: [None; 2],
-            key_repeat: [None; 2],
-            key_repeat_carry: [None; 2],
             active_lasers: [None; 2],
             hovered_panel: [None; 2],
             pending_packets: vec![
@@ -785,11 +754,7 @@ impl OverlayManager {
         hash_values(&[
             self.prefs.keyboard_mode as u64,
             self.prefs.keyboard_layout as u64,
-            self.kb_shift as u64,
-            self.kb_shift_locked as u64,
-            self.kb_ctrl as u64,
-            self.kb_alt as u64,
-            self.win_indicator() as u64,
+            self.vkeys.indicator_hash(),
             self.keyboard_move_locked as u64,
             self.numpad_open as u64,
             self.voice_status_hash(),
@@ -803,11 +768,7 @@ impl OverlayManager {
             self.cached_kb_buttons = build_keyboard_buttons(
                 self.prefs.keyboard_mode,
                 self.prefs.keyboard_layout,
-                self.kb_shift,
-                self.kb_shift_locked,
-                self.kb_ctrl,
-                self.kb_alt,
-                self.win_indicator(),
+                self.modifier_indicators(),
                 self.keyboard_move_locked,
                 self.numpad_open,
                 &self.voice_status,
@@ -1728,11 +1689,10 @@ impl OverlayManager {
             }
 
             let primary_now = hand.primary_click || self.hand_pinching[hand_idx];
-            // Key auto-repeat only survives while the pointer stays held; the UI handler re-arms
-            // it each frame as long as the same key button is still under the ray.
-            self.key_repeat_carry[hand_idx] = self.key_repeat[hand_idx].take().filter(|_| primary_now);
-            // Win key press-and-hold runs independently of hover so a held Win is always released.
-            self.update_win_hold(now, hand_idx, primary_now);
+            // Physical-like keys: released when the trigger is up or the ray left the key, and
+            // modifier presses released with the trigger (runs before hover so nothing sticks).
+            self.vkeys
+                .begin_frame(&mut self.pending_packets, now, hand_idx, primary_now);
             let primary_just_pressed = primary_now && !self.prev_primary[hand_idx];
             let secondary_now = hand.secondary_click;
             let press_t = if self.prefs.reduced_motion {
@@ -2251,6 +2211,22 @@ impl OverlayManager {
             self.persist_prefs();
         }
 
+        // Desktop clicks consume one-shot modifiers (Shift+click, Ctrl+click) like Sticky Keys;
+        // modifier releases are appended after the mouse-up so the click sees them held.
+        let pointer_buttons: Vec<bool> = self
+            .pending_packets
+            .iter()
+            .filter_map(|p| match p {
+                OverlayClientPacket::Pointer(OverlayPointerEvent::Button { pressed, .. }) => {
+                    Some(*pressed)
+                }
+                _ => None,
+            })
+            .collect();
+        for pressed in pointer_buttons {
+            self.vkeys.pointer_button(&mut self.pending_packets, pressed);
+        }
+
         let (filtered, capture_changed) =
             self.input_mask
                 .filter_buttons(raw_buttons, captured[0], captured[1], classify_hand);
@@ -2483,49 +2459,60 @@ impl OverlayManager {
             UiSurfaceKind::Keyboard => {
                 self.ensure_keyboard_buttons();
                 let (idx, action) = hit_test_buttons(&self.cached_kb_buttons, uv)?;
-                let repeat_vk = match action {
-                    KeyboardAction::VirtualKey(vk) => Some(vk),
-                    _ => None,
+                let slot = KeySlot {
+                    surface: KEY_SURFACE_KEYBOARD,
+                    button: idx,
                 };
-                self.update_key_repeat(
-                    now,
-                    hand_idx,
-                    UiSurfaceKind::Keyboard,
-                    idx,
-                    repeat_vk,
-                    clicked,
-                    held,
-                );
                 if clicked {
-                    let cue = if action == KeyboardAction::ToggleWin {
-                        // Tap vs. hold is decided on release / after the hold threshold.
-                        self.begin_win_press(now, hand_idx)
-                    } else {
-                        self.execute_keyboard_action(action, head_pose)
+                    let cue = match action {
+                        // Physical-like: down now, up when the trigger is released / ray leaves.
+                        KeyboardAction::VirtualKey(vk) => {
+                            self.vkeys
+                                .press_key(&mut self.pending_packets, now, hand_idx, slot, vk);
+                            UiFeedbackCue::KeyPress
+                        }
+                        other => match keyboard_modifier(&other) {
+                            Some(m) => {
+                                let was_down = self.vkeys.is_down(m);
+                                self.vkeys
+                                    .press_modifier(&mut self.pending_packets, now, hand_idx, m);
+                                // Lock / cancel is decided on release; down-press feels like a key.
+                                if was_down {
+                                    UiFeedbackCue::Click
+                                } else {
+                                    UiFeedbackCue::ToggleOn
+                                }
+                            }
+                            None => self.execute_keyboard_action(other, head_pose),
+                        },
                     };
                     self.emit_feedback(cue, Some(side));
+                } else if held {
+                    self.vkeys
+                        .continue_key(&mut self.pending_packets, now, hand_idx, slot);
                 }
                 Some(idx)
             }
             UiSurfaceKind::Numpad => {
                 self.ensure_numpad_buttons();
                 let (idx, action) = hit_test_buttons(&self.cached_np_buttons, uv)?;
-                let repeat_vk = match action {
-                    NumpadAction::VirtualKey(vk) => Some(vk),
-                    _ => None,
+                let slot = KeySlot {
+                    surface: KEY_SURFACE_NUMPAD,
+                    button: idx,
                 };
-                self.update_key_repeat(
-                    now,
-                    hand_idx,
-                    UiSurfaceKind::Numpad,
-                    idx,
-                    repeat_vk,
-                    clicked,
-                    held,
-                );
                 if clicked {
-                    let cue = self.execute_numpad_action(action);
+                    let cue = match action {
+                        NumpadAction::VirtualKey(vk) => {
+                            self.vkeys
+                                .press_key(&mut self.pending_packets, now, hand_idx, slot, vk);
+                            UiFeedbackCue::KeyPress
+                        }
+                        other => self.execute_numpad_action(other),
+                    };
                     self.emit_feedback(cue, Some(side));
+                } else if held {
+                    self.vkeys
+                        .continue_key(&mut self.pending_packets, now, hand_idx, slot);
                 }
                 Some(idx)
             }
@@ -2664,11 +2651,7 @@ impl OverlayManager {
             UiSurfaceKind::Keyboard => collect(&build_keyboard_buttons(
                 self.prefs.keyboard_mode,
                 self.prefs.keyboard_layout,
-                self.kb_shift,
-                self.kb_shift_locked,
-                self.kb_ctrl,
-                self.kb_alt,
-                self.win_indicator(),
+                self.modifier_indicators(),
                 self.keyboard_move_locked,
                 self.numpad_open,
                 &self.voice_status,
@@ -3227,292 +3210,73 @@ impl OverlayManager {
         }
     }
 
-    /// Press-and-hold auto-repeat for virtual keys: after `KEY_REPEAT_DELAY` of continuous hold on
-    /// the same key button, re-send press/release every `KEY_REPEAT_INTERVAL` (like a hardware
-    /// keyboard). The initial press itself is handled by the regular click path.
-    #[allow(clippy::too_many_arguments)]
-    fn update_key_repeat(
-        &mut self,
-        now: Instant,
-        hand_idx: usize,
-        surface: UiSurfaceKind,
-        button_idx: usize,
-        vk: Option<u16>,
-        clicked: bool,
-        held: bool,
-    ) {
-        let Some(vk) = vk else {
-            return;
-        };
-        if clicked {
-            self.key_repeat[hand_idx] = Some(KeyRepeatState {
-                surface,
-                button_idx,
-                vk,
-                next_at: now + KEY_REPEAT_DELAY,
-            });
-            return;
-        }
-        if !held {
-            return;
-        }
-        let Some(mut state) = self.key_repeat_carry[hand_idx].take() else {
-            return;
-        };
-        if state.surface != surface || state.button_idx != button_idx || state.vk != vk {
-            return;
-        }
-        if now >= state.next_at {
-            for pressed in [true, false] {
-                self.pending_packets
-                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                        vk,
-                        pressed,
-                    }));
-            }
-            state.next_at = now + KEY_REPEAT_INTERVAL;
-        }
-        self.key_repeat[hand_idx] = Some(state);
-    }
-
     fn push_vk(&mut self, vk: u16, pressed: bool) {
         self.pending_packets
             .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey { vk, pressed }));
     }
 
-    /// Win key highlighted: armed one-shot, or physically held down.
-    fn win_indicator(&self) -> bool {
-        self.kb_win || self.win_hold.is_some_and(|h| h.down_sent)
-    }
-
-    /// Win key button pressed (trigger down). Double tap fires a bare Win press (Start menu);
-    /// otherwise the tap/hold decision is deferred to `update_win_hold`.
-    fn begin_win_press(&mut self, now: Instant, hand_idx: usize) -> UiFeedbackCue {
-        if self.win_hold.is_some() {
-            return UiFeedbackCue::Click;
-        }
-        if self.kb_win
-            && self
-                .last_win_tap_time
-                .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_TAP_WINDOW)
-        {
-            self.kb_win = false;
-            self.last_win_tap_time = None;
-            self.push_vk(VK_LWIN, true);
-            self.push_vk(VK_LWIN, false);
-            return UiFeedbackCue::KeyPress;
-        }
-        self.win_hold = Some(WinHoldState {
-            hand_idx,
-            pressed_at: now,
-            down_sent: false,
-        });
-        UiFeedbackCue::Click
-    }
-
-    /// Per-frame Win hold tracking: after `WIN_HOLD_THRESHOLD` a real VK_LWIN key-down is sent and
-    /// released when the trigger is let go. A short press toggles the one-shot Win modifier.
-    fn update_win_hold(&mut self, now: Instant, hand_idx: usize, primary_now: bool) {
-        let Some(mut hold) = self.win_hold else {
-            return;
-        };
-        if hold.hand_idx != hand_idx {
-            return;
-        }
-        if primary_now {
-            if !hold.down_sent && now.saturating_duration_since(hold.pressed_at) >= WIN_HOLD_THRESHOLD {
-                hold.down_sent = true;
-                self.kb_win = false;
-                self.push_vk(VK_LWIN, true);
-            }
-            self.win_hold = Some(hold);
-            return;
-        }
-        self.win_hold = None;
-        if hold.down_sent {
-            self.push_vk(VK_LWIN, false);
-        } else {
-            self.kb_win = !self.kb_win;
-            self.last_win_tap_time = self.kb_win.then_some(now);
+    fn modifier_indicators(&self) -> crate::ui_widgets::ModifierIndicators {
+        crate::ui_widgets::ModifierIndicators {
+            shift: self.vkeys.indicator(Modifier::Shift),
+            ctrl: self.vkeys.indicator(Modifier::Ctrl),
+            alt: self.vkeys.indicator(Modifier::Alt),
+            win: self.vkeys.indicator(Modifier::Win),
         }
     }
 
-    /// Releases any held/armed modifiers on the host (keyboard closed, overlay hidden, disconnect).
+    /// Releases every key/modifier still down on the host (keyboard closed, overlay hidden).
     fn release_held_keys(&mut self) {
-        if self.win_hold.take().is_some_and(|h| h.down_sent) {
-            self.push_vk(VK_LWIN, false);
-        }
-        self.kb_win = false;
-        self.last_win_tap_time = None;
+        self.vkeys.release_all(&mut self.pending_packets);
     }
 
+    /// Fixed shortcut chord. Keys the user already holds stay down (like pressing a physical
+    /// shortcut while a modifier is held); one-shot modifiers are not consumed.
+    fn send_shortcut(&mut self, chord: &[u16]) {
+        let mods: Vec<u16> = chord
+            .iter()
+            .copied()
+            .filter(|&vk| {
+                !Modifier::ALL
+                    .iter()
+                    .any(|&m| m.vk() == vk && self.vkeys.is_down(m))
+            })
+            .collect();
+        for &vk in &mods {
+            self.push_vk(vk, true);
+        }
+        for &vk in mods.iter().rev() {
+            self.push_vk(vk, false);
+        }
+    }
+
+    /// Non-pointer keyboard action (tests, harness). Keys are instant press+release; modifiers
+    /// toggle their latch. Pointer interaction goes through `handle_ui_interaction` instead.
     fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) -> UiFeedbackCue {
+        if let Some(m) = keyboard_modifier(&action) {
+            self.vkeys
+                .tap_modifier(&mut self.pending_packets, Instant::now(), m);
+            return if self.vkeys.is_down(m) {
+                UiFeedbackCue::ToggleOn
+            } else {
+                UiFeedbackCue::ToggleOff
+            };
+        }
         match action {
             KeyboardAction::VirtualKey(vk) => {
-                // While Win is physically held, keys are sent bare (Win is already down on host).
-                let win_oneshot = self.kb_win && !self.win_hold.is_some_and(|h| h.down_sent);
-                if win_oneshot {
-                    self.push_vk(VK_LWIN, true);
-                }
-                if self.kb_ctrl {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x11,
-                            pressed: true,
-                        }));
-                }
-                if self.kb_alt {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x12,
-                            pressed: true,
-                        }));
-                }
-                if self.kb_shift {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x10,
-                            pressed: true,
-                        }));
-                }
-
-                self.pending_packets
-                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                        vk,
-                        pressed: true,
-                    }));
-                self.pending_packets
-                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                        vk,
-                        pressed: false,
-                    }));
-
-                if self.kb_shift {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x10,
-                            pressed: false,
-                        }));
-                    if !self.kb_shift_locked {
-                        self.kb_shift = false;
-                    }
-                }
-                if self.kb_alt {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x12,
-                            pressed: false,
-                        }));
-                    self.kb_alt = false;
-                }
-                if self.kb_ctrl {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x11,
-                            pressed: false,
-                        }));
-                    self.kb_ctrl = false;
-                }
-                if win_oneshot {
-                    self.push_vk(VK_LWIN, false);
-                    self.kb_win = false;
-                    self.last_win_tap_time = None;
-                }
+                self.vkeys.tap_key(&mut self.pending_packets, vk);
                 UiFeedbackCue::KeyPress
             }
             KeyboardAction::ShortcutScreenshot => {
-                for (vk, pressed) in [
-                    (VK_LWIN, true),
-                    (0x10, true),
-                    (b'S' as u16, true),
-                    (b'S' as u16, false),
-                    (0x10, false),
-                    (VK_LWIN, false),
-                ] {
-                    self.push_vk(vk, pressed);
-                }
+                self.send_shortcut(&[VK_LWIN, 0x10, b'S' as u16]);
                 UiFeedbackCue::KeyPress
             }
-            KeyboardAction::ToggleWin => {
-                // Direct (non-pointer) activation: plain one-shot toggle.
-                self.kb_win = !self.kb_win;
-                self.last_win_tap_time = None;
-                if self.kb_win {
-                    UiFeedbackCue::ToggleOn
-                } else {
-                    UiFeedbackCue::ToggleOff
-                }
-            }
             KeyboardAction::ShortcutCopy => {
-                for (vk, pressed) in [
-                    (0x11, true),
-                    (b'C' as u16, true),
-                    (b'C' as u16, false),
-                    (0x11, false),
-                ] {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk,
-                            pressed,
-                        }));
-                }
+                self.send_shortcut(&[0x11, b'C' as u16]);
                 UiFeedbackCue::KeyPress
             }
             KeyboardAction::ShortcutPaste => {
-                for (vk, pressed) in [
-                    (0x11, true),
-                    (b'V' as u16, true),
-                    (b'V' as u16, false),
-                    (0x11, false),
-                ] {
-                    self.pending_packets
-                        .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk,
-                            pressed,
-                        }));
-                }
+                self.send_shortcut(&[0x11, b'V' as u16]);
                 UiFeedbackCue::KeyPress
-            }
-            KeyboardAction::ToggleShift => {
-                let now = Instant::now();
-                if self.kb_shift_locked {
-                    // Tapping Shift while locked releases the lock.
-                    self.kb_shift_locked = false;
-                    self.kb_shift = false;
-                    self.last_shift_tap_time = None;
-                } else if self.kb_shift
-                    && self
-                        .last_shift_tap_time
-                        .is_some_and(|prev| now.saturating_duration_since(prev) <= DOUBLE_TAP_WINDOW)
-                {
-                    // Double tap: lock Shift on.
-                    self.kb_shift_locked = true;
-                    self.last_shift_tap_time = None;
-                } else {
-                    self.kb_shift = !self.kb_shift;
-                    self.last_shift_tap_time = self.kb_shift.then_some(now);
-                }
-                if self.kb_shift {
-                    UiFeedbackCue::ToggleOn
-                } else {
-                    UiFeedbackCue::ToggleOff
-                }
-            }
-            KeyboardAction::ToggleCtrl => {
-                self.kb_ctrl = !self.kb_ctrl;
-                if self.kb_ctrl {
-                    UiFeedbackCue::ToggleOn
-                } else {
-                    UiFeedbackCue::ToggleOff
-                }
-            }
-            KeyboardAction::ToggleAlt => {
-                self.kb_alt = !self.kb_alt;
-                if self.kb_alt {
-                    UiFeedbackCue::ToggleOn
-                } else {
-                    UiFeedbackCue::ToggleOff
-                }
             }
             KeyboardAction::ToggleNumpad => {
                 self.toggle_numpad(head_pose);
@@ -3539,22 +3303,16 @@ impl OverlayManager {
                 self.keyboard_open = false;
                 UiFeedbackCue::Close
             }
+            KeyboardAction::ToggleShift
+            | KeyboardAction::ToggleCtrl
+            | KeyboardAction::ToggleAlt
+            | KeyboardAction::ToggleWin => unreachable!("handled as modifiers above"),
         }
     }
-
     fn execute_numpad_action(&mut self, action: NumpadAction) -> UiFeedbackCue {
         match action {
             NumpadAction::VirtualKey(vk) => {
-                self.pending_packets
-                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                        vk,
-                        pressed: true,
-                    }));
-                self.pending_packets
-                    .push(OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                        vk,
-                        pressed: false,
-                    }));
+                self.vkeys.tap_key(&mut self.pending_packets, vk);
                 UiFeedbackCue::KeyPress
             }
             NumpadAction::ToggleMoveLock => {
@@ -3566,6 +3324,9 @@ impl OverlayManager {
                 }
             }
             NumpadAction::Close => {
+                if !self.keyboard_open {
+                    self.release_held_keys();
+                }
                 self.numpad_open = false;
                 UiFeedbackCue::Close
             }
@@ -3603,7 +3364,7 @@ impl OverlayManager {
     fn toggle_keyboard(&mut self, head_pose: Pose) {
         self.keyboard_open = !self.keyboard_open;
         self.keyboard_hidden_by_toggle = false;
-        if !self.keyboard_open {
+        if !self.keyboard_open && !self.numpad_open {
             self.release_held_keys();
         }
         if self.keyboard_open {
@@ -4363,6 +4124,7 @@ fn hash_str(s: &str) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::virtual_keys::{KEY_REPEAT_DELAY, KEY_REPEAT_INTERVAL};
     use crate::ui_widgets::KeyboardLayout;
     use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId};
 
@@ -4711,11 +4473,7 @@ mod tests {
         let btns = build_keyboard_buttons(
             mode,
             KeyboardLayout::Ansi,
-            false,
-            false,
-            false,
-            false,
-            false,
+            crate::ui_widgets::ModifierIndicators::default(),
             false,
             false,
             &VoiceStatus::Disabled,
@@ -4788,11 +4546,7 @@ mod tests {
         let jis_btns = build_keyboard_buttons(
             KeyboardMode::Compact,
             KeyboardLayout::Jis,
-            false,
-            false,
-            false,
-            false,
-            false,
+            crate::ui_widgets::ModifierIndicators::default(),
             false,
             false,
             &VoiceStatus::Disabled,
@@ -5733,32 +5487,6 @@ mod tests {
         assert!(mgr.take_feedback().is_empty());
     }
 
-    #[test]
-    fn double_tap_shift_locks_until_tapped_again() {
-        let head = Pose {
-            orientation: Quat::IDENTITY,
-            position: Vec3::new(0.0, 1.6, 0.0),
-        };
-        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
-
-        // Single tap: one-shot shift, cleared by the next key.
-        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
-        assert!(mgr.kb_shift && !mgr.kb_shift_locked);
-        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
-        assert!(!mgr.kb_shift && !mgr.kb_shift_locked);
-
-        // Double tap: locked, survives key presses.
-        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
-        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
-        assert!(mgr.kb_shift && mgr.kb_shift_locked);
-        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
-        assert!(mgr.kb_shift && mgr.kb_shift_locked);
-
-        // Tap while locked: released.
-        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
-        assert!(!mgr.kb_shift && !mgr.kb_shift_locked);
-    }
-
     fn key_events(mgr: &OverlayManager) -> Vec<(u16, bool)> {
         mgr.pending_packets
             .iter()
@@ -5771,6 +5499,132 @@ mod tests {
             .collect()
     }
 
+    fn kb_button_uv(mgr: &mut OverlayManager, action: KeyboardAction) -> Vec2 {
+        mgr.ensure_keyboard_buttons();
+        let btn = mgr
+            .cached_kb_buttons
+            .iter()
+            .find(|b| b.action == action)
+            .unwrap_or_else(|| panic!("{action:?} key"));
+        Vec2::new(
+            (btn.rect_uv[0] + btn.rect_uv[2]) * 0.5,
+            (btn.rect_uv[1] + btn.rect_uv[3]) * 0.5,
+        )
+    }
+
+    /// One pointer frame on the keyboard for `hand`: begin-of-frame release logic + hit test.
+    fn kb_frame(
+        mgr: &mut OverlayManager,
+        t: Instant,
+        hand: usize,
+        uv: Option<Vec2>,
+        clicked: bool,
+        held: bool,
+    ) {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        mgr.vkeys
+            .begin_frame(&mut mgr.pending_packets, t, hand, held);
+        if let Some(uv) = uv {
+            let side = if hand == 0 { HandSide::Left } else { HandSide::Right };
+            mgr.handle_ui_interaction(t, hand, side, UiSurfaceKind::Keyboard, uv, clicked, held, head);
+        }
+    }
+
+    #[test]
+    fn double_tap_shift_locks_until_tapped_again() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        use crate::virtual_keys::Latch;
+
+        // Single tap: one-shot shift (really down on host), cleared by the next key.
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        assert!(mgr.vkeys.is_down(Modifier::Shift));
+        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
+        assert!(!mgr.vkeys.is_down(Modifier::Shift));
+
+        // Double tap: locked, survives key presses.
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        assert_eq!(mgr.vkeys.latch(Modifier::Shift), Latch::Locked);
+        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(0x41), head);
+        assert!(mgr.vkeys.is_down(Modifier::Shift));
+
+        // Tap while locked: released.
+        mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
+        assert!(!mgr.vkeys.is_down(Modifier::Shift));
+    }
+
+    #[test]
+    fn keyboard_key_is_held_while_trigger_is_held_and_repeats_key_down() {
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let a = kb_button_uv(&mut mgr, KeyboardAction::VirtualKey(0x41));
+        let t0 = Instant::now();
+        kb_frame(&mut mgr, t0, 1, Some(a), true, true);
+        assert_eq!(key_events(&mgr), vec![(0x41, true)], "key-down only on press");
+        mgr.pending_packets.clear();
+        kb_frame(&mut mgr, t0 + KEY_REPEAT_DELAY / 2, 1, Some(a), false, true);
+        assert!(key_events(&mgr).is_empty(), "held, no release, no repeat yet");
+        kb_frame(&mut mgr, t0 + KEY_REPEAT_DELAY, 1, Some(a), false, true);
+        kb_frame(&mut mgr, t0 + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL, 1, Some(a), false, true);
+        assert_eq!(key_events(&mgr), vec![(0x41, true), (0x41, true)], "typematic key-down");
+        mgr.pending_packets.clear();
+        kb_frame(&mut mgr, t0 + KEY_REPEAT_DELAY * 3, 1, Some(a), false, false);
+        assert_eq!(key_events(&mgr), vec![(0x41, false)], "released with the trigger");
+    }
+
+    #[test]
+    fn shift_tap_holds_shift_on_host_for_hover_and_click_then_releases() {
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let shift = kb_button_uv(&mut mgr, KeyboardAction::ToggleShift);
+        let t0 = Instant::now();
+        kb_frame(&mut mgr, t0, 1, Some(shift), true, true);
+        assert_eq!(key_events(&mgr), vec![(0x10, true)], "Shift goes down immediately");
+        kb_frame(&mut mgr, t0 + Duration::from_millis(60), 1, None, false, false);
+        assert!(mgr.vkeys.is_down(Modifier::Shift), "tap latches Shift (Discord Shift-hover)");
+        mgr.pending_packets.clear();
+
+        // Desktop Shift+click: Shift is released only after the mouse-up.
+        mgr.pending_packets.push(OverlayClientPacket::Pointer(OverlayPointerEvent::Button {
+            overlay_id: OverlayId(1),
+            uv: Vec2::splat(0.5),
+            button: MouseButton::Left,
+            pressed: true,
+        }));
+        mgr.vkeys.pointer_button(&mut mgr.pending_packets, true);
+        assert!(mgr.vkeys.is_down(Modifier::Shift));
+        mgr.vkeys.pointer_button(&mut mgr.pending_packets, false);
+        assert_eq!(key_events(&mgr), vec![(0x10, false)]);
+    }
+
+    #[test]
+    fn alt_held_with_one_hand_while_other_hand_presses_tab_repeatedly() {
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let alt = kb_button_uv(&mut mgr, KeyboardAction::ToggleAlt);
+        let tab = kb_button_uv(&mut mgr, KeyboardAction::VirtualKey(0x09));
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        kb_frame(&mut mgr, t0, 0, Some(alt), true, true);
+        for i in 0..2u64 {
+            let t = t0 + ms(100 + i * 200);
+            kb_frame(&mut mgr, t, 0, Some(alt), false, true);
+            kb_frame(&mut mgr, t, 1, Some(tab), true, true);
+            kb_frame(&mut mgr, t + ms(80), 0, Some(alt), false, true);
+            kb_frame(&mut mgr, t + ms(80), 1, None, false, false);
+        }
+        kb_frame(&mut mgr, t0 + ms(600), 0, None, false, false);
+        assert_eq!(
+            key_events(&mgr),
+            vec![(0x12, true), (0x09, true), (0x09, false), (0x09, true), (0x09, false), (0x12, false)]
+        );
+        assert!(!mgr.vkeys.is_down(Modifier::Alt));
+    }
+
     #[test]
     fn win_tap_chords_next_key_and_screenshot_shortcut() {
         let head = Pose {
@@ -5778,147 +5632,48 @@ mod tests {
             position: Vec3::new(0.0, 1.6, 0.0),
         };
         let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
-        let t0 = Instant::now();
-
-        // Short tap arms Win (decided on release), next key is sent as Win+Shift+S.
-        mgr.begin_win_press(t0, 1);
-        mgr.update_win_hold(t0 + Duration::from_millis(80), 1, false);
-        assert!(mgr.kb_win && mgr.win_indicator());
+        mgr.execute_keyboard_action(KeyboardAction::ToggleWin, head);
         mgr.execute_keyboard_action(KeyboardAction::ToggleShift, head);
-        mgr.pending_packets.clear();
         mgr.execute_keyboard_action(KeyboardAction::VirtualKey(b'S' as u16), head);
+        let chord = vec![
+            (0x10, true),
+            (0x53, true),
+            (0x53, false),
+            (0x10, false),
+            (VK_LWIN, false),
+        ];
+        let mut expected = vec![(VK_LWIN, true)];
+        expected.extend(chord);
+        assert_eq!(key_events(&mgr), expected);
+
+        mgr.pending_packets.clear();
+        mgr.execute_keyboard_action(KeyboardAction::ShortcutScreenshot, head);
+        assert_eq!(key_events(&mgr), expected, "one-tap button sends the same chord");
+    }
+
+    #[test]
+    fn closing_keyboard_or_hiding_overlay_releases_held_keys() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let win = kb_button_uv(&mut mgr, KeyboardAction::ToggleWin);
+        let t0 = Instant::now();
+        kb_frame(&mut mgr, t0, 1, Some(win), true, true);
+        kb_frame(&mut mgr, t0 + Duration::from_millis(600), 1, Some(win), false, true);
+        mgr.pending_packets.clear();
+        mgr.execute_keyboard_action(KeyboardAction::Close, head);
+        // Lone Win released by the system (not the user): masked so Start does not open.
         assert_eq!(
             key_events(&mgr),
             vec![
-                (VK_LWIN, true),
-                (0x10, true),
-                (0x53, true),
-                (0x53, false),
-                (0x10, false),
-                (VK_LWIN, false),
+                (crate::virtual_keys::VK_MENU_MASK, true),
+                (crate::virtual_keys::VK_MENU_MASK, false),
+                (VK_LWIN, false)
             ]
         );
-        assert!(!mgr.kb_win && !mgr.kb_shift);
-
-        // One-tap screenshot button sends the identical chord.
-        let chord = key_events(&mgr);
-        mgr.pending_packets.clear();
-        mgr.execute_keyboard_action(KeyboardAction::ShortcutScreenshot, head);
-        assert_eq!(key_events(&mgr), chord);
-    }
-
-    #[test]
-    fn win_double_tap_sends_bare_win_press() {
-        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
-        let t0 = Instant::now();
-        mgr.begin_win_press(t0, 1);
-        mgr.update_win_hold(t0 + Duration::from_millis(60), 1, false);
-        mgr.pending_packets.clear();
-        mgr.begin_win_press(t0 + Duration::from_millis(200), 1);
-        assert_eq!(key_events(&mgr), vec![(VK_LWIN, true), (VK_LWIN, false)]);
-        assert!(!mgr.kb_win && mgr.win_hold.is_none());
-    }
-
-    #[test]
-    fn win_press_and_hold_sends_real_held_key_until_release() {
-        let head = Pose {
-            orientation: Quat::IDENTITY,
-            position: Vec3::new(0.0, 1.6, 0.0),
-        };
-        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
-        let t0 = Instant::now();
-        mgr.begin_win_press(t0, 1);
-        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD / 2, 1, true);
-        assert!(key_events(&mgr).is_empty(), "no key-down before hold threshold");
-        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD, 1, true);
-        assert_eq!(key_events(&mgr), vec![(VK_LWIN, true)]);
-        assert!(mgr.win_indicator());
-
-        // Other hand types while Win is held: key is sent bare (Win already down on host).
-        mgr.pending_packets.clear();
-        mgr.execute_keyboard_action(KeyboardAction::VirtualKey(b'D' as u16), head);
-        assert_eq!(key_events(&mgr), vec![(0x44, true), (0x44, false)]);
-        // The holding hand's state is untouched by the other hand's frame.
-        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD * 2, 0, false);
-        assert!(mgr.win_hold.is_some());
-
-        mgr.pending_packets.clear();
-        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD * 3, 1, false);
-        assert_eq!(key_events(&mgr), vec![(VK_LWIN, false)]);
-        assert!(!mgr.kb_win && !mgr.win_indicator());
-
-        // Closing the keyboard mid-hold releases Win on the host.
-        mgr.begin_win_press(t0 + WIN_HOLD_THRESHOLD * 4, 1);
-        mgr.update_win_hold(t0 + WIN_HOLD_THRESHOLD * 6, 1, true);
-        mgr.pending_packets.clear();
-        mgr.execute_keyboard_action(KeyboardAction::Close, head);
-        assert_eq!(key_events(&mgr), vec![(VK_LWIN, false)]);
-        assert!(mgr.win_hold.is_none());
-    }
-
-    #[test]
-    fn held_virtual_key_auto_repeats_after_delay() {
-        let head = Pose {
-            orientation: Quat::IDENTITY,
-            position: Vec3::new(0.0, 1.6, 0.0),
-        };
-        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
-        mgr.ensure_keyboard_buttons();
-        let (idx, btn) = mgr
-            .cached_kb_buttons
-            .iter()
-            .enumerate()
-            .find(|(_, b)| b.action == KeyboardAction::VirtualKey(0x41))
-            .expect("A key");
-        let uv = Vec2::new(
-            (btn.rect_uv[0] + btn.rect_uv[2]) * 0.5,
-            (btn.rect_uv[1] + btn.rect_uv[3]) * 0.5,
-        );
-        let count_a = |m: &OverlayManager| {
-            m.pending_packets
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p,
-                        OverlayClientPacket::Key(OverlayKeyEvent::VirtualKey {
-                            vk: 0x41,
-                            pressed: true
-                        })
-                    )
-                })
-                .count()
-        };
-        let t0 = Instant::now();
-        let mut frame = |m: &mut OverlayManager, t: Instant, clicked: bool| {
-            m.key_repeat_carry[1] = m.key_repeat[1].take();
-            m.handle_ui_interaction(
-                t,
-                1,
-                HandSide::Right,
-                UiSurfaceKind::Keyboard,
-                uv,
-                clicked,
-                true,
-                head,
-            );
-        };
-        mgr.pending_packets.clear();
-        frame(&mut mgr, t0, true);
-        assert_eq!(count_a(&mgr), 1, "initial press types once");
-        frame(&mut mgr, t0 + KEY_REPEAT_DELAY / 2, false);
-        assert_eq!(count_a(&mgr), 1, "no repeat before the delay");
-        frame(&mut mgr, t0 + KEY_REPEAT_DELAY, false);
-        assert_eq!(count_a(&mgr), 2, "repeat starts after the delay");
-        frame(&mut mgr, t0 + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL / 2, false);
-        assert_eq!(count_a(&mgr), 2);
-        frame(&mut mgr, t0 + KEY_REPEAT_DELAY + KEY_REPEAT_INTERVAL, false);
-        assert_eq!(count_a(&mgr), 3);
-        // Releasing (no frame re-arm) stops repeating.
-        mgr.key_repeat_carry[1] = None;
-        mgr.key_repeat[1] = None;
-        frame(&mut mgr, t0 + KEY_REPEAT_DELAY * 3, false);
-        assert_eq!(count_a(&mgr), 3);
-        let _ = idx;
+        assert!(!mgr.vkeys.is_down(Modifier::Win));
     }
 
     #[test]

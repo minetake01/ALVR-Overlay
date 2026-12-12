@@ -7,6 +7,7 @@ pub mod state;
 pub mod storage;
 pub mod ui_canvas;
 pub mod ui_widgets;
+pub mod virtual_keys;
 
 pub use feedback::{HapticPulse, UiFeedbackCue, UiFeedbackEvent, UiSoundEvent, UiSoundKind, UiSoundMixer};
 pub use geometry::{
