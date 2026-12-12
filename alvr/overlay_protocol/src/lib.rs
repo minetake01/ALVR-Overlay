@@ -507,6 +507,13 @@ pub struct OverlayHostConfig {
     pub saved_monitor_scales: BTreeMap<String, SavedMonitorScale>,
     /// Forwards Windows toast notifications into VR.
     pub notifications_enabled: bool,
+    /// Opt-in: relay VR pointer/keyboard input through an elevated helper (launched with a UAC
+    /// prompt from the ALVR Dashboard) so windows running as administrator can be operated.
+    /// Defaults to `false`.
+    pub elevated_input_helper: bool,
+    /// Opt-in: start the elevated input helper through a Task Scheduler task (registered once with a
+    /// UAC prompt) so no UAC prompt appears on later starts. Defaults to `false`.
+    pub elevated_input_helper_no_uac: bool,
     /// Opt-in voice dictation switch. Defaults to `false`; nothing is ever downloaded until enabled
     /// and a model is explicitly downloaded by the user.
     pub voice_enabled: bool,
@@ -531,6 +538,8 @@ impl OverlayHostConfig {
             auto_apply_display_scale: true,
             saved_monitor_scales: BTreeMap::new(),
             notifications_enabled: true,
+            elevated_input_helper: false,
+            elevated_input_helper_no_uac: false,
             voice_enabled: false,
             voice_model: None,
             voice_language: VoiceLanguage::Auto,
@@ -667,5 +676,7 @@ mod tests {
         assert!(cfg.voice_model.is_none());
         assert_eq!(cfg.max_fps, 45);
         assert!(cfg.notifications_enabled);
+        assert!(!cfg.elevated_input_helper);
+        assert!(!cfg.elevated_input_helper_no_uac);
     }
 }

@@ -178,6 +178,25 @@ pub fn build_streamer(
         .unwrap();
     }
 
+    // Build the opt-in elevated overlay input helper
+    if cfg!(windows) {
+        let _push_guard = sh.push_dir(afs::crate_dir("overlay_server"));
+        cmd!(
+            sh,
+            "cargo build {common_flags_ref...} --bin alvr_overlay_input_helper"
+        )
+        .run()
+        .unwrap();
+
+        sh.copy_file(
+            artifacts_dir.join(afs::exec_fname("alvr_overlay_input_helper")),
+            build_layout
+                .executables_dir
+                .join(afs::exec_fname("alvr_overlay_input_helper")),
+        )
+        .unwrap();
+    }
+
     // copy dependencies
     if cfg!(windows) {
         sh.copy_file(

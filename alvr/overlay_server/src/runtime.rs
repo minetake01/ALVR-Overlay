@@ -151,6 +151,9 @@ fn run_worker(
     backends
         .capture
         .set_sharpening(host_cfg.pre_encode_sharpening);
+    backends
+        .input
+        .set_elevated_relay(host_cfg.elevated_input_helper);
     let mut last_status_sent = Instant::now() - SYSTEM_STATUS_INTERVAL;
     let mut last_sent_status: Option<alvr_overlay_protocol::HostSystemStatus> = None;
     let mut last_cfg_poll = Instant::now();
@@ -356,6 +359,9 @@ fn run_worker(
                 OverlayClientPacket::UpdateHostConfig(new_cfg) => {
                     host_cfg = new_cfg;
                     voice_ctrl.on_config_updated(&host_cfg);
+                    backends
+                        .input
+                        .set_elevated_relay(host_cfg.elevated_input_helper);
                     if let Err(e) = save_host_config(&config_dir, &host_cfg) {
                         error!("Failed to save overlay host config: {e:#}");
                     }
@@ -580,6 +586,9 @@ fn run_worker(
 
                     host_cfg = updated;
                     voice_ctrl.on_config_updated(&host_cfg);
+                    backends
+                        .input
+                        .set_elevated_relay(host_cfg.elevated_input_helper);
 
                     let mut display_changed = false;
                     if !host_cfg.auto_apply_display_scale && prev_auto {

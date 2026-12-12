@@ -110,7 +110,11 @@ impl Dashboard {
             statistics_tab: StatisticsTab::new(),
             settings_tab: SettingsTab::new(),
             #[cfg(not(target_arch = "wasm32"))]
-            overlay_tab: components::OverlayTab::new(),
+            overlay_tab: {
+                let mut tab = components::OverlayTab::new();
+                tab.start_elevated_helper_if_enabled(creation_context.egui_ctx.clone());
+                tab
+            },
             #[cfg(not(target_arch = "wasm32"))]
             installation_tab: components::InstallationTab::new(),
             logs_tab: LogsTab::new(),

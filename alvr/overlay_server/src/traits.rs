@@ -74,6 +74,9 @@ pub trait InputInjector: Send {
     ) -> Result<()>;
 
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()>;
+
+    /// Enables/disables forwarding input to the opt-in elevated input helper (if supported).
+    fn set_elevated_relay(&mut self, _enabled: bool) {}
 }
 
 /// Abstract host system status (volume, battery, clock) backend.

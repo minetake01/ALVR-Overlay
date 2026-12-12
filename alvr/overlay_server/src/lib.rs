@@ -24,22 +24,27 @@ pub fn start_default_runtime(
     config_dir: PathBuf,
     callbacks: OverlayServerCallbacks,
 ) -> OverlayServerRuntime {
-    OverlayServerRuntime::start(codec, config_dir, callbacks, create_platform_backends)
+    let dir = config_dir.clone();
+    OverlayServerRuntime::start(codec, config_dir, callbacks, move || {
+        create_platform_backends(dir)
+    })
 }
 
 #[cfg(windows)]
-fn create_platform_backends() -> Result<PlatformBackends> {
+fn create_platform_backends(config_dir: PathBuf) -> Result<PlatformBackends> {
+    // On Windows the config dir is the streamer root, which also holds the executables
+    // (including the opt-in elevated input helper).
     Ok(PlatformBackends {
         capture: Box::new(win32::capture_dxgi::DxgiCaptureBackend::new()?),
         encoder: Box::new(win32::nvenc::NvencEncoderBackend::new()),
-        input: Box::new(win32::input::Win32InputInjector::new()),
+        input: Box::new(win32::elevated_input::RelayInputInjector::new(&config_dir)),
         system: Box::new(win32::system::Win32SystemStatusBackend::new()),
         notifications: Box::new(win32::notifications::Win32NotificationBackend::new()),
     })
 }
 
 #[cfg(not(windows))]
-fn create_platform_backends() -> Result<PlatformBackends> {
+fn create_platform_backends(_config_dir: PathBuf) -> Result<PlatformBackends> {
     alvr_common::anyhow::bail!(
         "Overlay server backend is currently implemented for Windows + NVIDIA NVENC only"
     )

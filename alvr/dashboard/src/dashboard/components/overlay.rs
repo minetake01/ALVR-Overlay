@@ -53,6 +53,23 @@ pub struct OverlayTab {
     test_recorder: Option<MicRecorder>,
     test_voice: Arc<Mutex<TestVoiceState>>,
     last_error: Option<String>,
+    /// `Some(..)` while the UAC launch of the elevated input helper is pending or failed.
+    elevated_helper_launch: Arc<Mutex<Option<Result<(), String>>>>,
+    elevated_helper_launching: Arc<std::sync::atomic::AtomicBool>,
+    elevated_helper_running: bool,
+    last_elevated_helper_check: Option<Instant>,
+    elevated_job_kind: Arc<Mutex<ElevatedJobKind>>,
+    elevated_job_finished: Arc<Mutex<Option<(ElevatedJobKind, Result<(), String>)>>>,
+    /// Cached "no-UAC scheduled task is registered" state (`None` = re-check).
+    no_uac_task_installed: Option<bool>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(windows), allow(dead_code))]
+enum ElevatedJobKind {
+    StartHelper,
+    InstallTask,
+    UninstallTask,
 }
 
 impl OverlayTab {
@@ -79,7 +96,227 @@ impl OverlayTab {
                 error: None,
             })),
             last_error: None,
+            elevated_helper_launch: Arc::new(Mutex::new(None)),
+            elevated_helper_launching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            elevated_helper_running: false,
+            last_elevated_helper_check: None,
+            elevated_job_kind: Arc::new(Mutex::new(ElevatedJobKind::StartHelper)),
+            elevated_job_finished: Arc::new(Mutex::new(None)),
+            no_uac_task_installed: None,
         }
+    }
+
+    /// Starts the elevated helper at Dashboard launch when the user has opted in.
+    pub fn start_elevated_helper_if_enabled(&mut self, ctx: egui::Context) {
+        #[cfg(windows)]
+        if self.config.elevated_input_helper
+            && !alvr_overlay_server::win32::elevated_input::is_helper_running()
+        {
+            self.start_elevated_helper(ctx);
+        }
+        #[cfg(not(windows))]
+        let _ = ctx;
+    }
+
+    /// Runs a blocking elevated operation (UAC prompt, scheduled task) off the UI thread.
+    /// Returns `false` if another elevated operation is still in progress.
+    #[cfg(windows)]
+    fn spawn_elevated_job(
+        &mut self,
+        kind: ElevatedJobKind,
+        ctx: egui::Context,
+        job: impl FnOnce() -> alvr_common::anyhow::Result<()> + Send + 'static,
+    ) -> bool {
+        use std::sync::atomic::Ordering;
+
+        if self.elevated_helper_launching.swap(true, Ordering::SeqCst) {
+            return false;
+        }
+        *self.elevated_job_kind.lock() = kind;
+        let result = Arc::clone(&self.elevated_helper_launch);
+        let launching = Arc::clone(&self.elevated_helper_launching);
+        let finished = Arc::clone(&self.elevated_job_finished);
+        *result.lock() = None;
+        thread::Builder::new()
+            .name("alvr-overlay-elevate".into())
+            .spawn(move || {
+                let res = job().map_err(|e| format!("{e:#}"));
+                *result.lock() = Some(res.clone());
+                *finished.lock() = Some((kind, res));
+                launching.store(false, Ordering::SeqCst);
+                ctx.request_repaint();
+            })
+            .ok();
+        self.last_elevated_helper_check = None;
+        true
+    }
+
+    #[cfg(windows)]
+    fn start_elevated_helper(&mut self, ctx: egui::Context) {
+        use alvr_overlay_server::win32::{
+            elevated_input::{current_user_sid_string, is_helper_running, launch_elevated_helper},
+            helper_task,
+        };
+
+        if is_helper_running() {
+            return;
+        }
+        let executables_dir = crate::get_filesystem_layout().executables_dir;
+        let config_dir = self.config_dir.clone();
+        let no_uac = self.config.elevated_input_helper_no_uac;
+        self.spawn_elevated_job(ElevatedJobKind::StartHelper, ctx, move || {
+            if no_uac {
+                // Re-register (one UAC prompt) when the task is missing or the installed copy is
+                // older than this build's helper, then start it through the task without UAC.
+                if !helper_task::is_task_installed()
+                    || helper_task::is_installed_copy_outdated(&executables_dir)
+                {
+                    helper_task::request_install(
+                        &executables_dir,
+                        &config_dir,
+                        &current_user_sid_string()?,
+                    )?;
+                }
+                helper_task::run_task()
+            } else {
+                launch_elevated_helper(&executables_dir, &config_dir)
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn install_no_uac_task(&mut self, ctx: egui::Context) {
+        use alvr_overlay_server::win32::{elevated_input::current_user_sid_string, helper_task};
+
+        let executables_dir = crate::get_filesystem_layout().executables_dir;
+        let config_dir = self.config_dir.clone();
+        self.spawn_elevated_job(ElevatedJobKind::InstallTask, ctx, move || {
+            helper_task::request_install(&executables_dir, &config_dir, &current_user_sid_string()?)?;
+            if !alvr_overlay_server::win32::elevated_input::is_helper_running() {
+                helper_task::run_task()?;
+            }
+            Ok(())
+        });
+    }
+
+    #[cfg(windows)]
+    fn uninstall_no_uac_task(&mut self, ctx: egui::Context) {
+        use alvr_overlay_server::win32::helper_task;
+
+        if !helper_task::is_task_installed() {
+            return;
+        }
+        let executables_dir = crate::get_filesystem_layout().executables_dir;
+        self.spawn_elevated_job(ElevatedJobKind::UninstallTask, ctx, move || {
+            helper_task::request_uninstall(&executables_dir)
+        });
+    }
+
+    /// Applies the outcome of a finished elevated operation to the settings.
+    #[cfg(windows)]
+    fn handle_finished_elevated_job(&mut self) {
+        let Some((kind, res)) = self.elevated_job_finished.lock().take() else {
+            return;
+        };
+        match (kind, res) {
+            (ElevatedJobKind::InstallTask, Err(e)) => {
+                // Registration declined or failed: keep the safer UAC-per-start mode.
+                self.config.elevated_input_helper_no_uac = false;
+                self.save();
+                self.last_error = Some(format!("Registering the no-UAC start task failed: {e}"));
+            }
+            (ElevatedJobKind::UninstallTask, Err(e)) => {
+                self.last_error = Some(format!(
+                    "Removing the no-UAC start task failed: {e}. Remove \"{}\" in Task Scheduler \
+                     to finish.",
+                    alvr_overlay_server::win32::helper_task::TASK_NAME
+                ));
+            }
+            _ => {}
+        }
+        self.no_uac_task_installed = None;
+    }
+
+    /// Offers removal when the no-UAC task is still registered although the option is off
+    /// (e.g. the setting was changed elsewhere or a removal was declined).
+    #[cfg(windows)]
+    fn stale_no_uac_task_ui(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering;
+
+        if self.config.elevated_input_helper_no_uac
+            || self.elevated_helper_launching.load(Ordering::SeqCst)
+        {
+            return;
+        }
+        let installed = *self
+            .no_uac_task_installed
+            .get_or_insert_with(alvr_overlay_server::win32::helper_task::is_task_installed);
+        if !installed {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            ui.label(
+                RichText::new("The no-UAC start task is still registered.")
+                    .size(12.0)
+                    .color(theme::KO_RED),
+            );
+            if ui.button("Remove task").clicked() {
+                self.uninstall_no_uac_task(ui.ctx().clone());
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn elevated_helper_status_ui(&mut self, ui: &mut Ui) {
+        use std::sync::atomic::Ordering;
+
+        if self
+            .last_elevated_helper_check
+            .is_none_or(|t| t.elapsed().as_secs_f32() >= 2.0)
+        {
+            self.last_elevated_helper_check = Some(Instant::now());
+            self.elevated_helper_running =
+                alvr_overlay_server::win32::elevated_input::is_helper_running();
+        }
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(2));
+
+        let launching = self.elevated_helper_launching.load(Ordering::SeqCst);
+        let launch_error = match &*self.elevated_helper_launch.lock() {
+            Some(Err(e)) => Some(e.clone()),
+            _ => None,
+        };
+        ui.horizontal(|ui| {
+            ui.add_space(24.0);
+            if self.elevated_helper_running {
+                ui.label(
+                    RichText::new("Elevated input helper is running")
+                        .size(12.0)
+                        .color(theme::OK_GREEN),
+                );
+            } else if launching {
+                ui.spinner();
+                let text = match *self.elevated_job_kind.lock() {
+                    ElevatedJobKind::StartHelper if self.config.elevated_input_helper_no_uac => {
+                        "Starting the helper..."
+                    }
+                    _ => "Waiting for the administrator (UAC) prompt...",
+                };
+                ui.label(RichText::new(text).size(12.0));
+            } else {
+                ui.label(
+                    RichText::new(
+                        launch_error.unwrap_or_else(|| "Elevated input helper is not running".into()),
+                    )
+                    .size(12.0)
+                    .color(theme::KO_RED),
+                );
+                if ui.button("Start helper").clicked() {
+                    self.start_elevated_helper(ui.ctx().clone());
+                }
+            }
+        });
     }
 
     fn save(&mut self) {
@@ -203,6 +440,9 @@ impl OverlayTab {
             }
         }
 
+        #[cfg(windows)]
+        self.handle_finished_elevated_job();
+
         let mut changed = false;
 
         ScrollArea::vertical().show(ui, |ui| {
@@ -214,6 +454,10 @@ impl OverlayTab {
                 );
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("Reset Defaults").clicked() {
+                        #[cfg(windows)]
+                        if self.config.elevated_input_helper_no_uac {
+                            self.uninstall_no_uac_task(ui.ctx().clone());
+                        }
                         self.config = OverlayHostConfig::default();
                         changed = true;
                         self.refresh_monitor_statuses();
@@ -448,6 +692,67 @@ impl OverlayTab {
                         "Forward Windows toast notifications into VR",
                     )
                     .changed();
+
+                #[cfg(windows)]
+                {
+                    ui.add_space(6.0);
+                    let toggled = ui
+                        .checkbox(
+                            &mut self.config.elevated_input_helper,
+                            "Allow operating administrator windows (opt-in, requires UAC)",
+                        )
+                        .on_hover_text(
+                            "Windows blocks input from SteamVR into apps running as \
+                             administrator. When enabled, a small helper is started with \
+                             administrator rights (UAC prompt) to relay VR pointer and keyboard \
+                             input. It only accepts input from SteamVR on this PC and exits when \
+                             this option is turned off.",
+                        )
+                        .changed();
+                    if toggled {
+                        changed = true;
+                        if self.config.elevated_input_helper {
+                            // Persist first: the helper exits immediately if the opt-in is off.
+                            self.save();
+                            self.start_elevated_helper(ui.ctx().clone());
+                        } else if self.config.elevated_input_helper_no_uac {
+                            // Turning the feature off also removes the no-UAC start task.
+                            self.config.elevated_input_helper_no_uac = false;
+                            self.uninstall_no_uac_task(ui.ctx().clone());
+                        }
+                    }
+                    if self.config.elevated_input_helper {
+                        ui.horizontal(|ui| {
+                            ui.add_space(24.0);
+                            let toggled = ui
+                                .checkbox(
+                                    &mut self.config.elevated_input_helper_no_uac,
+                                    "Start the helper without UAC prompts (opt-in)",
+                                )
+                                .on_hover_text(
+                                    "Registers a Windows Task Scheduler task (one UAC prompt) \
+                                     that starts the helper with administrator rights, so later \
+                                     starts need no UAC prompt. The helper is copied to an \
+                                     admin-only folder under Program Files so other programs \
+                                     cannot replace it. Lower security: any program running as \
+                                     you can start the helper without a prompt. Turning this off \
+                                     removes the task (one UAC prompt).",
+                                )
+                                .changed();
+                            if toggled {
+                                changed = true;
+                                self.save();
+                                if self.config.elevated_input_helper_no_uac {
+                                    self.install_no_uac_task(ui.ctx().clone());
+                                } else {
+                                    self.uninstall_no_uac_task(ui.ctx().clone());
+                                }
+                            }
+                        });
+                        self.elevated_helper_status_ui(ui);
+                    }
+                    self.stale_no_uac_task_ui(ui);
+                }
             });
 
             ui.add_space(12.0);
