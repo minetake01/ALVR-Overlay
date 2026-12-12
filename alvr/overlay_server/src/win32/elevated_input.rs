@@ -283,8 +283,24 @@ impl RelayInputInjector {
             }
             self.last_connect_attempt = Some(now);
             match HelperClient::connect(&self.helper_exe) {
-                Ok(client) => {
+                Ok(mut client) => {
                     alvr_common::info!("Connected to elevated overlay input helper");
+                    // Keys held down by local injection (e.g. a held Win key) become the helper's
+                    // responsibility, so their release is sent exactly once and a hold survives
+                    // the switch. Re-sending key-down is harmless (looks like key auto-repeat).
+                    let held = self.local.take_held_keys();
+                    let handed_over = held.iter().all(|&vk| {
+                        client
+                            .send(&HelperMessage::Key(OverlayKeyEvent::VirtualKey {
+                                vk,
+                                pressed: true,
+                            }))
+                            .is_ok()
+                    });
+                    if !handed_over {
+                        self.local.restore_held_keys(held);
+                        return false;
+                    }
                     self.client = Some(client);
                 }
                 Err(e) => {

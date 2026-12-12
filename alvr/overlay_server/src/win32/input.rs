@@ -38,6 +38,21 @@ impl Win32InputInjector {
             held_keys: Vec::new(),
         }
     }
+
+    /// Hands over ownership of keys currently held down without releasing them on the host
+    /// (used when another injector takes over and becomes responsible for the release).
+    pub fn take_held_keys(&mut self) -> Vec<u16> {
+        std::mem::take(&mut self.held_keys)
+    }
+
+    /// Re-adopts keys whose ownership could not be handed over (see `take_held_keys`).
+    pub fn restore_held_keys(&mut self, keys: Vec<u16>) {
+        for vk in keys {
+            if !self.held_keys.contains(&vk) {
+                self.held_keys.push(vk);
+            }
+        }
+    }
 }
 
 impl Drop for Win32InputInjector {
@@ -302,5 +317,26 @@ impl InputInjector for Win32InputInjector {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn held_keys_hand_over_and_restore_without_duplicates() {
+        let mut inj = Win32InputInjector::new();
+        inj.held_keys = vec![0x5B, 0x10];
+        let taken = inj.take_held_keys();
+        assert_eq!(taken, vec![0x5B, 0x10]);
+        assert!(inj.held_keys.is_empty(), "handed-over keys are no longer released on drop");
+
+        inj.held_keys.push(0x10);
+        inj.restore_held_keys(taken);
+        assert_eq!(inj.held_keys, vec![0x10, 0x5B]);
+
+        // Leave nothing held so dropping the injector does not inject real key-ups.
+        inj.take_held_keys();
     }
 }
