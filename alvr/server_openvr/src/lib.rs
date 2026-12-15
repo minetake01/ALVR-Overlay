@@ -592,6 +592,49 @@ extern "C" fn set_video_config_nals(buffer_ptr: *const u8, len: i32, codec: i32)
     }
 }
 
+#[repr(C)]
+struct FfiNalInfo {
+    start: u32,
+    body: u32,
+    end: u32,
+    nal_type: u8,
+}
+
+/// Shared Annex-B NAL splitter used by both the main and overlay C++ encoders.
+#[unsafe(export_name = "AlvrSplitAnnexB")]
+extern "C" fn alvr_split_annex_b(
+    codec: i32,
+    data: *const u8,
+    len: u32,
+    out: *mut FfiNalInfo,
+    capacity: u32,
+) -> u32 {
+    if data.is_null() || len == 0 {
+        return 0;
+    }
+    let codec = match codec {
+        0 => CodecType::H264,
+        1 => CodecType::Hevc,
+        _ => CodecType::AV1,
+    };
+    let bytes = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let nals = alvr_overlay_server::nal::split_annex_b_nals(codec, bytes);
+
+    if !out.is_null() && capacity > 0 {
+        let out = unsafe { std::slice::from_raw_parts_mut(out, capacity as usize) };
+        for (dest, nal) in out.iter_mut().zip(nals.iter()) {
+            *dest = FfiNalInfo {
+                start: nal.start as u32,
+                body: nal.body as u32,
+                end: nal.end as u32,
+                nal_type: nal.nal_type,
+            };
+        }
+    }
+
+    nals.len() as u32
+}
+
 #[unsafe(export_name = "GetEyeTrackedFoveationCenters")]
 extern "C" fn get_eye_tracked_foveation_centers(timestamp_ns: u64) -> FfiFoveationCenters {
     let centers = EYE_TRACKED_FOVEATION

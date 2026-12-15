@@ -7,6 +7,7 @@ fn main() {
         println!("cargo:rerun-if-changed=cpp/overlay_nvenc.cpp");
         println!("cargo:rerun-if-changed={nvenc_dir}/NvEncoder.cpp");
         println!("cargo:rerun-if-changed={nvenc_dir}/NvEncoderD3D11.cpp");
+        println!("cargo:rerun-if-changed={nvenc_dir}/NvEncoderVui.h");
 
         cc::Build::new()
             .cpp(true)

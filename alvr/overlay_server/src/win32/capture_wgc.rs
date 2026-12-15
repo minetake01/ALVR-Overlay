@@ -2,7 +2,8 @@ use alvr_common::{
     anyhow::{Context, Result, anyhow},
     glam::UVec2,
 };
-use alvr_overlay_protocol::{AtlasRect, CaptureSourceId, CaptureSourceInfo};
+use crate::traits::{CaptureSourceKey, PlatformCaptureSource};
+use alvr_overlay_protocol::AtlasRect;
 use windows::{
     Graphics::{
         Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession},
@@ -29,7 +30,8 @@ use windows::{
         },
         UI::WindowsAndMessaging::{
             EnumWindows, GWL_EXSTYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, IsIconic, IsWindow, IsWindowVisible, WS_EX_TOOLWINDOW,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
+            WS_EX_TOOLWINDOW,
         },
     },
     core::{BOOL, Interface, factory},
@@ -37,11 +39,11 @@ use windows::{
 
 const MAX_ENUMERATED_WINDOWS: usize = 24;
 
-pub fn enumerate_capturable_windows() -> Vec<CaptureSourceInfo> {
-    let mut results = Vec::<CaptureSourceInfo>::new();
+pub fn enumerate_capturable_windows() -> Vec<PlatformCaptureSource> {
+    let mut results = Vec::<PlatformCaptureSource>::new();
 
     unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let out = unsafe { &mut *(lparam.0 as *mut Vec<CaptureSourceInfo>) };
+        let out = unsafe { &mut *(lparam.0 as *mut Vec<PlatformCaptureSource>) };
         if out.len() >= MAX_ENUMERATED_WINDOWS {
             return BOOL(0);
         }
@@ -93,15 +95,22 @@ pub fn enumerate_capturable_windows() -> Vec<CaptureSourceInfo> {
         if width < 160 || height < 120 {
             return BOOL(1);
         }
+        let mut process_id = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut process_id));
+        }
 
-        out.push(CaptureSourceInfo {
-            id: CaptureSourceId::Window {
+        out.push(PlatformCaptureSource {
+            key: CaptureSourceKey::Window {
                 hwnd: hwnd.0 as usize as u64,
             },
+            stable_key: format!(
+                "window\0{process_id}\0{title}\0{}",
+                hwnd.0 as usize as u64
+            ),
             title,
             resolution: UVec2::new(width, height),
             is_primary: false,
-            scale_state: None,
         });
 
         BOOL(1)
@@ -110,23 +119,11 @@ pub fn enumerate_capturable_windows() -> Vec<CaptureSourceInfo> {
     unsafe {
         let _ = EnumWindows(
             Some(enum_cb),
-            LPARAM((&mut results as *mut Vec<CaptureSourceInfo>) as isize),
+            LPARAM((&mut results as *mut Vec<PlatformCaptureSource>) as isize),
         );
     }
 
     results
-}
-
-pub fn window_desktop_rect(hwnd_raw: u64) -> Option<(i32, i32, u32, u32)> {
-    let hwnd = HWND(hwnd_raw as usize as *mut _);
-    let mut rect = RECT::default();
-    unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
-    let w = (rect.right - rect.left).max(0) as u32;
-    let h = (rect.bottom - rect.top).max(0) as u32;
-    if w == 0 || h == 0 {
-        return None;
-    }
-    Some((rect.left, rect.top, w, h))
 }
 
 pub struct ActiveWgcWindowTile {

@@ -7,7 +7,7 @@
 //! without any UAC prompt. The copy lives in Program Files so that user-level processes cannot
 //! replace the executable the task elevates.
 
-use super::elevated_input::{INPUT_HELPER_EXE, launch_elevated_helper_with_args};
+use super::elevated_input::launch_elevated_helper_with_args;
 use alvr_common::anyhow::{Context, Result, bail};
 use std::{
     fs,
@@ -26,7 +26,7 @@ pub fn installed_helper_exe() -> PathBuf {
     program_files
         .join("ALVR")
         .join("OverlayInputHelper")
-        .join(INPUT_HELPER_EXE)
+        .join(alvr_filesystem::overlay_input_helper_fname())
 }
 
 fn schtasks(args: &[&str]) -> Result<bool> {
@@ -49,7 +49,7 @@ pub fn is_task_installed() -> bool {
 /// Returns `true` if the installed helper copy differs from the one bundled with this build.
 pub fn is_installed_copy_outdated(executables_dir: &Path) -> bool {
     match (
-        fs::read(executables_dir.join(INPUT_HELPER_EXE)),
+        fs::read(executables_dir.join(alvr_filesystem::overlay_input_helper_fname())),
         fs::read(installed_helper_exe()),
     ) {
         (Ok(bundled), Ok(installed)) => bundled != installed,

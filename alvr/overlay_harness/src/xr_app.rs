@@ -17,7 +17,7 @@ use alvr_overlay_client::{
     OrderedOverlayLayer, SurfaceUpload, UiSurfaceKind, cylinder_layer_pose, cylinder_radius, laser,
     sort_overlay_layers,
 };
-use alvr_overlay_protocol::OverlayShape;
+use alvr_overlay_client::OverlayShape;
 use openxr as xr;
 use std::{
     cell::RefCell,
@@ -159,7 +159,9 @@ impl TextureSwapchain {
 struct Input {
     action_set: xr::ActionSet,
     trigger: xr::Action<f32>,
+    trigger_click: xr::Action<bool>,
     squeeze: xr::Action<f32>,
+    squeeze_click: xr::Action<bool>,
     stick: xr::Action<xr::Vector2f>,
     stick_click: xr::Action<bool>,
     primary: xr::Action<bool>, // X / A click
@@ -181,7 +183,9 @@ impl Input {
         let aim = set.create_action::<xr::Posef>("aim", "Aim", &hands)?;
         let grip = set.create_action::<xr::Posef>("grip", "Grip", &hands)?;
         let trigger = set.create_action::<f32>("trigger", "Trigger", &hands)?;
+        let trigger_click = set.create_action::<bool>("trigger_click", "Trigger click", &hands)?;
         let squeeze = set.create_action::<f32>("squeeze", "Squeeze", &hands)?;
+        let squeeze_click = set.create_action::<bool>("squeeze_click", "Squeeze click", &hands)?;
         let stick = set.create_action::<xr::Vector2f>("stick", "Thumbstick", &hands)?;
         let stick_click = set.create_action::<bool>("stick_click", "Thumbstick click", &hands)?;
         let primary = set.create_action::<bool>("primary", "X/A", &hands)?;
@@ -202,7 +206,9 @@ impl Input {
                 xr::Binding::new(&aim, p(&format!("{base}/aim/pose"))?),
                 xr::Binding::new(&grip, p(&format!("{base}/grip/pose"))?),
                 xr::Binding::new(&trigger, p(&format!("{base}/trigger/value"))?),
+                xr::Binding::new(&trigger_click, p(&format!("{base}/trigger/click"))?),
                 xr::Binding::new(&squeeze, p(&format!("{base}/squeeze/value"))?),
+                xr::Binding::new(&squeeze_click, p(&format!("{base}/squeeze/click"))?),
                 xr::Binding::new(&stick, p(&format!("{base}/thumbstick"))?),
                 xr::Binding::new(&stick_click, p(&format!("{base}/thumbstick/click"))?),
                 xr::Binding::new(&primary, p(&format!("{base}/{primary_btn}/click"))?),
@@ -225,7 +231,9 @@ impl Input {
             grip_spaces: [space(&grip, hands[0])?, space(&grip, hands[1])?],
             action_set: set,
             trigger,
+            trigger_click,
             squeeze,
+            squeeze_click,
             stick,
             stick_click,
             primary,
@@ -273,22 +281,22 @@ impl Input {
                 Vec2::new(s.current_state.x, s.current_state.y)
             });
             let trigger_value = f(&self.trigger);
-            let squeeze = f(&self.squeeze) > 0.65;
-            let primary_click = b(&self.primary);
+            let primary_click = trigger_value > 0.65 || b(&self.trigger_click);
+            let squeeze = f(&self.squeeze) > 0.65 || b(&self.squeeze_click);
 
             // Same mapping as client_openxr::interaction::poll_overlay_hand_inputs
             out[idx] = HandOverlayInput {
                 aim_pose: locate(&self.aim_spaces[idx]),
                 wrist_pose: locate(&self.grip_spaces[idx]),
                 primary_trigger: trigger_value,
-                primary_click: trigger_value > 0.65,
+                primary_click,
                 secondary_click: b(&self.secondary),
                 right_click_touch_mod: b(&self.primary_touch),
-                right_click_press_mod: primary_click,
+                right_click_press_mod: b(&self.primary),
                 grab_held: squeeze,
                 stick,
                 toggle_button: idx == 0 && squeeze && b(&self.stick_click),
-                quick_toggle_tap: idx == 0 && primary_click,
+                quick_toggle_tap: idx == 0 && b(&self.primary),
                 hand_pinch_distance_m: None,
             };
         }
@@ -614,10 +622,11 @@ pub fn run(options: Options, quit: Arc<AtomicBool>) -> Result<()> {
                             );
                         }
                         _ => {
-                            order.push((false, quads.len()));
-                            quads.push(
-                                xr::CompositionLayerQuad::new()
-                                    .space(&stage)
+                    order.push((false, quads.len()));
+                    quads.push(
+                        xr::CompositionLayerQuad::new()
+                            .layer_flags(alpha)
+                            .space(&stage)
                                     .eye_visibility(xr::EyeVisibility::BOTH)
                                     .sub_image(sub_image)
                                     .pose(to_xr_pose(panel.screen_center_pose))

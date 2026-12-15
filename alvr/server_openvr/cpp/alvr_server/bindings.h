@@ -206,6 +206,19 @@ extern "C" void LogDebug(const char* stringPtr);
 extern "C" void LogEncoder(const char* stringPtr);
 extern "C" void LogPeriodically(const char* tag, const char* stringPtr);
 extern "C" void DriverReadyIdle(bool setDefaultChaprone);
+typedef struct FfiNalInfo {
+    unsigned int start;
+    unsigned int body;
+    unsigned int end;
+    unsigned char nal_type;
+} FfiNalInfo;
+extern "C" unsigned int AlvrSplitAnnexB(
+    int codec,
+    const unsigned char* data,
+    unsigned int len,
+    FfiNalInfo* out,
+    unsigned int capacity
+);
 extern "C" void SetVideoConfigNals(const unsigned char* configBuffer, int len, int codec);
 extern "C" void
 VideoSend(unsigned long long targetTimestampNs, unsigned char* buf, int len, bool isIdr);

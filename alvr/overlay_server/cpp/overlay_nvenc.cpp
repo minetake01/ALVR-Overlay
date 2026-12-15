@@ -1,4 +1,5 @@
 #include "NvEncoderD3D11.h"
+#include "NvEncoderVui.h"
 
 #include <cstdint>
 #include <cstring>
@@ -97,13 +98,7 @@ void fill_overlay_encode_config(
         hevc.repeatSPSPPS = 1;
         hevc.sliceMode = 0;
         hevc.sliceModeData = 0;
-        hevc.hevcVUIParameters.videoSignalTypePresentFlag = 1;
-        hevc.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-        hevc.hevcVUIParameters.videoFullRangeFlag = 1;
-        hevc.hevcVUIParameters.colourDescriptionPresentFlag = 1;
-        hevc.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        hevc.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
-        hevc.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        fill_nvenc_vui_color(hevc.hevcVUIParameters, false);
     } else {
         auto& h264 = encode_config.encodeCodecConfig.h264Config;
         h264.idrPeriod = NVENC_INFINITE_GOPLENGTH;
@@ -111,13 +106,7 @@ void fill_overlay_encode_config(
         h264.entropyCodingMode = NV_ENC_H264_ENTROPY_CODING_MODE_CABAC;
         h264.sliceMode = 0;
         h264.sliceModeData = 0;
-        h264.h264VUIParameters.videoSignalTypePresentFlag = 1;
-        h264.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-        h264.h264VUIParameters.videoFullRangeFlag = 1;
-        h264.h264VUIParameters.colourDescriptionPresentFlag = 1;
-        h264.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-        h264.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
-        h264.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+        fill_nvenc_vui_color(h264.h264VUIParameters, false);
     }
 }
 

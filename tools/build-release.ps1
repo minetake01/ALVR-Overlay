@@ -3,9 +3,9 @@
     Build ALVR-Overlay streamer (Windows) and/or client (Android APK) in release mode.
 
 .DESCRIPTION
-    Wraps `cargo xtask` with automatic ANDROID_NDK_ROOT / JAVA_HOME discovery and
-    preserves `build\alvr_streamer_windows\session.json` & `overlay_host_config.json`
-    by default.
+    Wraps `cargo xtask` with automatic ANDROID_NDK_ROOT / JAVA_HOME discovery. Normal
+    builds preserve streamer user data (session, overlay settings and downloaded voice
+    models); `-Package` produces a clean distribution and does not preserve local data.
 
 .EXAMPLE
     .\tools\build-release.ps1                    # Build both streamer and client (--release)
@@ -88,12 +88,6 @@ function Invoke-Checked {
 
 Push-Location $RepoRoot
 try {
-    $hostConfigPath = Join-Path $RepoRoot "build\alvr_streamer_windows\overlay_host_config.json"
-    $savedHostConfig = $null
-    if ($BuildStreamer -and -not $CleanConfig -and (Test-Path $hostConfigPath)) {
-        $savedHostConfig = Get-Content -Path $hostConfigPath -Raw -Encoding UTF8
-    }
-
     if ($BuildStreamer) {
         if ($Package) {
             Invoke-Checked "cargo" @("xtask", "package-streamer")
@@ -103,10 +97,6 @@ try {
                 $argsList += "--keep-config"
             }
             Invoke-Checked "cargo" $argsList
-        }
-
-        if ($null -ne $savedHostConfig) {
-            Set-Content -Path $hostConfigPath -Value $savedHostConfig -Encoding UTF8 -NoNewline
         }
     }
 

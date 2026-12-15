@@ -1,10 +1,7 @@
-use alvr_common::{
-    Pose,
-    glam::{UVec2, Vec2},
-};
+use alvr_common::glam::{UVec2, Vec2};
 use alvr_session::CodecType;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, time::Duration};
+use std::time::Duration;
 
 /// Multiplexed ALVR stream ID dedicated to overlay atlas video frames.
 pub const OVERLAY_VIDEO: u16 = 6;
@@ -13,11 +10,18 @@ pub const OVERLAY_VIDEO: u16 = 6;
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct OverlayId(pub u32);
 
-/// Capture source backing an overlay panel.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum CaptureSourceId {
-    Monitor { index: u32, device_name: String },
-    Window { hwnd: u64 },
+/// Opaque, host-issued identity of a capturable desktop source.
+///
+/// The numeric value is only meaningful to the host that issued it. Platform handles, enumeration
+/// order and source metadata are resolved on the host and never become part of the identity.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CaptureSourceId(pub u64);
+
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum CaptureSourceKind {
+    #[default]
+    Monitor,
+    Window,
 }
 
 /// Display-scale adjustment state for a monitor or resizable window.
@@ -38,6 +42,7 @@ pub struct SourceScaleState {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CaptureSourceInfo {
     pub id: CaptureSourceId,
+    pub kind: CaptureSourceKind,
     pub title: String,
     pub resolution: UVec2,
     pub is_primary: bool,
@@ -86,38 +91,6 @@ pub struct OverlayDecoderConfig {
     pub codec: CodecType,
     pub atlas_resolution: UVec2,
     pub config_buffer: Vec<u8>,
-}
-
-/// Reference frame to which an overlay panel is attached.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OverlayAnchor {
-    World,
-    Head,
-    LeftWrist,
-    RightWrist,
-}
-
-/// Surface geometry of an overlay composition layer.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
-pub enum OverlayShape {
-    Quad,
-    /// Curved cylindrical screen parameterized by its horizontal arc angle in radians.
-    /// Runtimes without `XR_KHR_composition_layer_cylinder` render this panel as a flat Quad
-    /// using the same width/height.
-    Cylinder { central_angle: f32 },
-}
-
-/// Per-panel spatial and visual configuration (persisted on client/session).
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct OverlayPanelConfig {
-    pub id: OverlayId,
-    pub source_id: CaptureSourceId,
-    pub anchor: OverlayAnchor,
-    pub local_pose: Pose,
-    pub width_meters: f32,
-    pub shape: OverlayShape,
-    pub opacity: f32,
-    pub interactive: bool,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -179,161 +152,6 @@ pub struct HostSystemStatus {
     pub local_date: String,
 }
 
-/// Update frequency for the live ALVR Telemetry overlay panel.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum TelemetryRefreshRate {
-    /// 0.5 Hz (every 2000 ms)
-    Hz05,
-    /// 1 Hz (every 1000 ms)
-    Hz1,
-    /// 2 Hz (every 500 ms, default)
-    #[default]
-    Hz2,
-    /// 4 Hz (every 250 ms)
-    Hz4,
-    /// 10 Hz (every 100 ms)
-    Hz10,
-}
-
-impl TelemetryRefreshRate {
-    pub fn interval_ms(self) -> u32 {
-        match self {
-            Self::Hz05 => 2000,
-            Self::Hz1 => 1000,
-            Self::Hz2 => 500,
-            Self::Hz4 => 250,
-            Self::Hz10 => 100,
-        }
-    }
-
-    pub fn interval(self) -> std::time::Duration {
-        std::time::Duration::from_millis(self.interval_ms() as u64)
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Hz05 => "0.5 Hz",
-            Self::Hz1 => "1 Hz",
-            Self::Hz2 => "2 Hz",
-            Self::Hz4 => "4 Hz",
-            Self::Hz10 => "10 Hz",
-        }
-    }
-
-    pub fn next(self) -> Self {
-        match self {
-            Self::Hz05 => Self::Hz1,
-            Self::Hz1 => Self::Hz2,
-            Self::Hz2 => Self::Hz4,
-            Self::Hz4 => Self::Hz10,
-            Self::Hz10 => Self::Hz05,
-        }
-    }
-}
-
-/// Live ALVR pipeline metrics (mirrors ALVR Dashboard Statistics).
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
-pub struct StreamMetricsSnapshot {
-    pub client_fps: f32,
-    pub server_fps: f32,
-    pub total_latency_ms: f32,
-    pub game_latency_ms: f32,
-    pub encode_latency_ms: f32,
-    pub network_latency_ms: f32,
-    pub decode_latency_ms: f32,
-    pub client_compositor_ms: f32,
-    pub video_bitrate_mbps: f32,
-    pub throughput_mbps: f32,
-    pub video_packets_per_sec: u32,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum KeyboardMode {
-    /// 75% compact keyboard with inverted-T arrows nestled in the bottom-right corner and optional
-    /// standalone floating Numpad overlay.
-    #[default]
-    Compact,
-    /// Full-size 100% keyboard with dedicated navigation/arrow cluster and integrated numpad.
-    FullSize,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub enum KeyboardLayout {
-    #[default]
-    Ansi,
-    Jis,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum RightClickMode {
-    /// Touch A/X + Pull Trigger (standard Quest Touch modifier) or direct B/Y.
-    #[default]
-    TouchModTrigger,
-    /// Press A/X + Pull Trigger (avoids accidental capacitive touch) or direct B/Y.
-    ClickModTrigger,
-    /// Direct B/Y button only.
-    DirectSecondary,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum DominantHand {
-    /// Right-handed: Wrist Watch sits on the Left wrist.
-    #[default]
-    Right,
-    /// Left-handed: Wrist Watch sits on the Right wrist.
-    Left,
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum GlanceSensitivity {
-    Tight,
-    #[default]
-    Normal,
-    Wide,
-}
-
-/// Controls how world-anchored overlays and floating UI orient relative to the horizon vs. head.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum OrientationMode {
-    /// Horizon-leveled when upright; smoothly follows head pitch and roll when lying down
-    /// (looking steeply up/down or tilting head sideways).
-    #[default]
-    Auto,
-    /// Always leveled to world horizon (vertical up, no roll).
-    Horizon,
-    /// Always follows full 3D head orientation (gaze direction and roll).
-    HeadAligned,
-}
-
-impl GlanceSensitivity {
-    /// Cosine of the half-angle gaze cone required to reveal the wrist watch.
-    pub fn enter_dot_threshold(self) -> f32 {
-        match self {
-            Self::Tight => 0.970,  // ~14° half-angle
-            Self::Normal => 0.951, // ~18° half-angle
-            Self::Wide => 0.914,   // ~24° half-angle
-        }
-    }
-
-    /// Cosine of the wider hysteresis half-angle cone that keeps an already-visible watch open
-    /// while reading or glancing up to its quick menu.
-    pub fn maintain_dot_threshold(self) -> f32 {
-        match self {
-            Self::Tight => 0.934,  // ~21° half-angle
-            Self::Normal => 0.899, // ~26° half-angle
-            Self::Wide => 0.848,   // ~32° half-angle
-        }
-    }
-}
-
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum NotifPosition {
-    #[default]
-    TopRight,
-    TopCenter,
-    BottomCenter,
-}
-
 /// Curated opt-in local speech-to-text models downloadable on demand on the PC host.
 ///
 /// Every model runs through the pinned transcribe.cpp runtime (GGUF weights).
@@ -341,7 +159,9 @@ pub enum NotifPosition {
 pub enum VoiceModelId {
     CohereTranscribe2,
     CohereTranscribe2Nano,
+    #[serde(alias = "WhisperLargeV3TurboQ5")]
     WhisperLargeV3Turbo,
+    #[serde(alias = "WhisperSmallQ5")]
     WhisperSmall,
     ParakeetTdtV3,
     Qwen3Asr06B,
@@ -461,24 +281,6 @@ pub enum VoiceStatus {
     Error(String),
 }
 
-/// Default local offset (meters) of the wrist watch relative to the host wrist grip pose
-/// (right-handed reference: left wrist; X is mirrored when left-handed).
-pub const DEFAULT_WRIST_OFFSET: [f32; 3] = [-0.012, 0.082, 0.058];
-
-/// Unified overlay configuration shared across ALVR Dashboard, PC Overlay Server, and VR Client.
-///
-/// Host-side overlay configuration stored on PC in `<config_dir>/overlay_host_config.json`.
-///
-/// Only PC streamer, Windows integration, and voice STT settings live here; Quest-only UI/input
-/// preferences are persisted locally on the headset in `overlay_prefs.json`.
-/// Saved per-monitor display scale target re-applied when a headset connects.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct SavedMonitorScale {
-    pub resolution: UVec2,
-    #[serde(default)]
-    pub dpi_percent: Option<u32>,
-}
-
 /// Direction for stepping a monitor or window's display scale.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ScaleStepDirection {
@@ -488,62 +290,24 @@ pub enum ScaleStepDirection {
     Increase,
 }
 
+/// The small set of host settings that is intentionally shared with the headset.
+///
+/// All other host settings (bitrate, sharpening, display-scale state, helper opt-ins and voice
+/// configuration) stay on the PC and never cross the wire.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
-pub struct OverlayHostConfig {
+pub struct SharedHostConfig {
     pub max_fps: u32,
-    /// Target video bitrate for the overlay stream in Mbps (configurable from ALVR Dashboard).
-    pub bitrate_mbps: u32,
-    /// Maximum packed atlas resolution (1 single 1080p monitor still encodes at native 1920x1088;
-    /// higher caps prevent downscaling when displaying 4K monitors or multiple panels).
     pub max_atlas_resolution: UVec2,
-    /// Pre-encode Contrast Adaptive Sharpening (CAS) strength (`0.0..=1.0`).
-    pub pre_encode_sharpening: f32,
-    /// When enabled, re-applies `saved_monitor_scales` to matching Windows monitors when a
-    /// headset connects and restores their original modes on disconnect.
-    pub auto_apply_display_scale: bool,
-    /// Per-monitor (`device_name`) display scale chosen from VR Panel Inspector.
-    /// Cleared per monitor when restored from VR or reset in the Dashboard.
-    pub saved_monitor_scales: BTreeMap<String, SavedMonitorScale>,
-    /// Forwards Windows toast notifications into VR.
     pub notifications_enabled: bool,
-    /// Opt-in: relay VR pointer/keyboard input through an elevated helper (launched with a UAC
-    /// prompt from the ALVR Dashboard) so windows running as administrator can be operated.
-    /// Defaults to `false`.
-    pub elevated_input_helper: bool,
-    /// Opt-in: start the elevated input helper through a Task Scheduler task (registered once with a
-    /// UAC prompt) so no UAC prompt appears on later starts. Defaults to `false`.
-    pub elevated_input_helper_no_uac: bool,
-    /// Opt-in voice dictation switch. Defaults to `false`; nothing is ever downloaded until enabled
-    /// and a model is explicitly downloaded by the user.
-    pub voice_enabled: bool,
-    pub voice_model: Option<VoiceModelId>,
-    pub voice_language: VoiceLanguage,
-    pub voice_mic_device: Option<String>,
 }
 
-impl Default for OverlayHostConfig {
+impl Default for SharedHostConfig {
     fn default() -> Self {
-        Self::new(45)
-    }
-}
-
-impl OverlayHostConfig {
-    pub fn new(default_max_fps: u32) -> Self {
         Self {
-            max_fps: default_max_fps.clamp(30, 60),
-            bitrate_mbps: 40,
+            max_fps: 45,
             max_atlas_resolution: UVec2::new(3840, 2160),
-            pre_encode_sharpening: 0.50,
-            auto_apply_display_scale: true,
-            saved_monitor_scales: BTreeMap::new(),
             notifications_enabled: true,
-            elevated_input_helper: false,
-            elevated_input_helper_no_uac: false,
-            voice_enabled: false,
-            voice_model: None,
-            voice_language: VoiceLanguage::Auto,
-            voice_mic_device: None,
         }
     }
 }
@@ -555,9 +319,8 @@ pub enum OverlayServerPacket {
     AtlasLayout(AtlasLayout),
     AvailableSources(Vec<CaptureSourceInfo>),
     SystemStatus(HostSystemStatus),
-    StreamMetrics(StreamMetricsSnapshot),
     Notification(HostNotification),
-    HostConfig(OverlayHostConfig),
+    HostConfig(SharedHostConfig),
     VoiceStatus(VoiceStatus),
     Error(String),
 }
@@ -585,12 +348,14 @@ pub enum OverlayClientPacket {
         left: bool,
         right: bool,
     },
-    /// Syncs VR preference edits back to PC `overlay_host_config.json`.
-    UpdateHostConfig(OverlayHostConfig),
+    /// Syncs the fields that are intentionally shared between VR and PC. Host-only fields are
+    /// never sent from the headset, so they cannot be overwritten by a stale client copy.
+    UpdateSharedHostConfig {
+        max_fps: u32,
+        notifications_enabled: bool,
+    },
     /// Starts or stops push-to-toggle voice dictation on the PC host (only when opted in).
     VoiceToggle,
-    /// Sets the target update interval (milliseconds) for server-pushed `StreamMetrics` snapshots.
-    SetMetricsIntervalMs(u32),
     /// Steps a monitor's or window's display scale wider (`Decrease`) or larger (`Increase`).
     /// All changes are restored automatically on disconnect.
     AdjustSourceScale {
@@ -625,11 +390,8 @@ mod tests {
             atlas_resolution: UVec2::new(2560, 1440),
             tiles: vec![
                 AtlasTileLayout {
-                    overlay_id: OverlayId(1),
-                    source_id: CaptureSourceId::Monitor {
-                        index: 0,
-                        device_name: r"\\.\DISPLAY1".to_owned(),
-                    },
+                overlay_id: OverlayId(1),
+                    source_id: CaptureSourceId(1),
                     atlas_rect: AtlasRect {
                         x: 0,
                         y: 0,
@@ -639,8 +401,8 @@ mod tests {
                     source_resolution: UVec2::new(1920, 1080),
                 },
                 AtlasTileLayout {
-                    overlay_id: OverlayId(2),
-                    source_id: CaptureSourceId::Window { hwnd: 0x1234 },
+                overlay_id: OverlayId(2),
+                    source_id: CaptureSourceId(2),
                     atlas_rect: AtlasRect {
                         x: 1920,
                         y: 0,
@@ -670,13 +432,10 @@ mod tests {
     }
 
     #[test]
-    fn host_config_defaults_to_opt_in_voice_disabled() {
-        let cfg = OverlayHostConfig::default();
-        assert!(!cfg.voice_enabled);
-        assert!(cfg.voice_model.is_none());
+    fn shared_host_config_defaults_are_explicit() {
+        let cfg = SharedHostConfig::default();
         assert_eq!(cfg.max_fps, 45);
+        assert_eq!(cfg.max_atlas_resolution, UVec2::new(3840, 2160));
         assert!(cfg.notifications_enabled);
-        assert!(!cfg.elevated_input_helper);
-        assert!(!cfg.elevated_input_helper_no_uac);
     }
 }

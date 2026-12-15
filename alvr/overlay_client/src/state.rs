@@ -7,27 +7,31 @@ use crate::{
         spawn_pose_in_front_of_head,
     },
     input_mask::{HandSide, InputMaskState},
+    model::{OverlayAnchor, OverlayPanelConfig, OverlayShape},
     motion::{MotionChannel, MotionSpec, OneEuroRayFilter, TactilePress, apply_origin_motion},
+    prefs::{
+        DEFAULT_WRIST_OFFSET, DominantHand, GlobalOverlayPrefs, KeyboardMode, NotifPosition,
+        PanelUiExtras, RightClickMode,
+    },
     storage::{self, LayoutStore},
     ui_canvas::UiCanvas,
     ui_widgets::{
-        DEFAULT_PANEL_MAX_WIDTH_M, DEFAULT_PANEL_MIN_WIDTH_M, DominantHand, GLOBAL_SETTINGS_TEX_H,
-        GLOBAL_SETTINGS_TEX_W, GlobalOverlayPrefs, GlobalSettingsAction, GlobalSliderKind,
-        KeyboardAction, KeyboardMode, LayoutSlotFeedback, METRICS_TEX_H, METRICS_TEX_W,
-        MetricsAction, NOTIF_TEX_H, NOTIF_TEX_W, NUMPAD_TEX_H, NUMPAD_TEX_W, NotifPosition,
-        NumpadAction, OverlayHostConfig, PANEL_MAX_WIDTH_M, PANEL_MIN_WIDTH_M, PICKER_TEX_H,
-        PICKER_TEX_W, PanelSliderKind, PanelUiExtras, PickerAction, RightClickMode, SETTINGS_TEX_H,
-        SETTINGS_TEX_W, SettingsAction, SettingsTab, TOOLBAR_TEX_H, TOOLBAR_TEX_W, ToolbarAction,
-        UiButton, VoiceStatus, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
-        WristMenuAction, WristWatchAction, build_global_settings_buttons, build_keyboard_buttons,
-        build_metrics_buttons, build_numpad_buttons, build_picker_buttons, build_settings_buttons,
+        DEFAULT_PANEL_MAX_WIDTH_M, DEFAULT_PANEL_MIN_WIDTH_M, GLOBAL_SETTINGS_TEX_H,
+        GLOBAL_SETTINGS_TEX_W, GlobalSettingsAction, GlobalSliderKind, KeyAction, KeySurfaceParams,
+        KeyboardAction, LayoutSlotFeedback, METRICS_TEX_H, METRICS_TEX_W, MetricsAction,
+        NOTIF_TEX_H, NOTIF_TEX_W, PANEL_MAX_WIDTH_M,
+        PANEL_MIN_WIDTH_M, PICKER_TEX_H, PICKER_TEX_W, PanelSliderKind, PickerAction,
+        SETTINGS_TEX_H, SETTINGS_TEX_W, SettingsAction, SettingsTab, TOOLBAR_TEX_H, TOOLBAR_TEX_W,
+        ToolbarAction, UiButton, VoiceStatus, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H,
+        WRIST_TEX_W, WristMenuAction, WristWatchAction, build_global_settings_buttons,
+        build_key_buttons, build_metrics_buttons, build_picker_buttons, build_settings_buttons,
         build_toolbar_buttons, build_wrist_menu_buttons, build_wrist_watch_buttons,
-        button_pixel_bbox, draw_keyboard_button, draw_numpad_button, hit_test_buttons,
-        keyboard_tex_size, render_global_settings, render_keyboard, render_metrics_panel,
-        render_notification, render_numpad, render_panel_settings, render_source_picker,
-        render_toolbar, render_wrist_menu, render_wrist_watch, slider_fraction_from_rect,
+        button_pixel_bbox, draw_key_button, hit_test_buttons, key_surface_tex_size,
+        render_global_settings, render_key_surface, render_metrics_panel, render_notifications,
+        render_panel_settings, render_source_picker, render_toolbar, render_wrist_menu,
+        render_wrist_watch, slider_fraction_from_rect,
     },
-    virtual_keys::{KeySlot, Modifier, VirtualKeyboard},
+    virtual_keys::{KeySlot, KeySurface, Modifier, VirtualKeyboard},
 };
 use serde::Serialize;
 use alvr_common::{
@@ -35,12 +39,12 @@ use alvr_common::{
     glam::{Quat, UVec2, Vec2, Vec3},
 };
 use alvr_overlay_protocol::{
-    AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo, DEFAULT_WRIST_OFFSET,
-    HostNotification, HostSystemStatus, MouseButton, OverlayAnchor, OverlayClientPacket, OverlayId,
-    OverlayKeyEvent, OverlayPanelConfig, OverlayPointerEvent, OverlayServerPacket, OverlayShape,
-    ScaleStepDirection, SourceScaleState, StreamMetricsSnapshot,
+    AtlasLayout, AtlasRect, CaptureSourceInfo, CaptureSourceKind,
+    HostNotification, HostSystemStatus, MouseButton, OverlayClientPacket, OverlayId,
+    OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket, ScaleStepDirection,
+    SharedHostConfig, SourceScaleState,
 };
-use alvr_packets::ButtonEntry;
+use alvr_packets::{ButtonEntry, StreamMetricsSnapshot};
 use std::{
     collections::{HashMap, VecDeque},
     path::PathBuf,
@@ -48,7 +52,6 @@ use std::{
 };
 
 const MAX_PANELS: usize = 4;
-const MAX_NOTIFICATIONS: usize = 4;
 const METRICS_HISTORY_LEN: usize = 40;
 const NOTIFICATION_LIFETIME: Duration = Duration::from_secs(6);
 const SAVE_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
@@ -63,9 +66,6 @@ const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
 const HOVER_FEEDBACK_COOLDOWN: Duration = Duration::from_millis(30);
 const SLIDER_DETENT_STEPS: f32 = 20.0;
 const VK_LWIN: u16 = 0x5B;
-/// `KeySlot::surface` tags for physical-key tracking.
-const KEY_SURFACE_KEYBOARD: u8 = 0;
-const KEY_SURFACE_NUMPAD: u8 = 1;
 
 // Optical Slate physical proportions (compact wrist watch, slim control rail, crisp popovers)
 const TOOLBAR_SIZE_M: Vec2 = Vec2::new(0.33, 0.048);
@@ -128,6 +128,165 @@ pub struct RenderOverlayPanel {
     pub sort_depth: f32,
 }
 
+/// Layer class tie-break for back-to-front sorting: at an identical depth desktop panels are
+/// submitted before client UI surfaces (preserving the historical ordering).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum LayerClass {
+    Panel,
+    Ui,
+}
+
+/// Explicit back-to-front sort key for a resolved render layer. Farthest depth first, then panel
+/// before UI, then stable ordinal order.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LayerSortKey {
+    pub sort_depth: f32,
+    pub class: LayerClass,
+    pub ordinal: usize,
+}
+
+impl LayerSortKey {
+    pub const fn panel(sort_depth: f32, ordinal: usize) -> Self {
+        Self {
+            sort_depth,
+            class: LayerClass::Panel,
+            ordinal,
+        }
+    }
+
+    pub const fn ui(sort_depth: f32, ordinal: usize) -> Self {
+        Self {
+            sort_depth,
+            class: LayerClass::Ui,
+            ordinal,
+        }
+    }
+
+    /// Strict back-to-front comparator (farthest first, closest last).
+    pub fn cmp_back_to_front(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .sort_depth
+            .total_cmp(&self.sort_depth)
+            .then_with(|| self.class.cmp(&other.class))
+            .then_with(|| self.ordinal.cmp(&other.ordinal))
+    }
+}
+
+/// Content payload of a desktop panel render layer.
+#[derive(Clone, Debug)]
+pub struct PanelLayerContent {
+    pub id: OverlayId,
+    pub shape: OverlayShape,
+    pub brightness: f32,
+    pub atlas_rect: AtlasRect,
+    pub hovered: bool,
+}
+
+/// Content payload of a client-rendered UI surface layer.
+#[derive(Clone, Debug)]
+pub struct UiLayerContent {
+    pub kind: UiSurfaceKind,
+    pub texture_size: UVec2,
+    pub upload: Option<SurfaceUpload>,
+}
+
+/// Common layer representation shared by desktop panels and client UI surfaces: geometry net of
+/// content, an explicit sort key, and an enum describing what the layer draws.
+#[derive(Clone, Debug)]
+pub enum LayerContent {
+    Panel(PanelLayerContent),
+    Ui(UiLayerContent),
+}
+
+#[derive(Clone, Debug)]
+pub struct RenderLayer {
+    pub pose: Pose,
+    pub size_meters: Vec2,
+    pub opacity: f32,
+    pub sort_key: LayerSortKey,
+    pub content: LayerContent,
+}
+
+impl RenderOverlayPanel {
+    pub fn layer_sort_key(&self, ordinal: usize) -> LayerSortKey {
+        LayerSortKey::panel(self.sort_depth, ordinal)
+    }
+
+    pub fn layer_content(&self) -> LayerContent {
+        LayerContent::Panel(PanelLayerContent {
+            id: self.id,
+            shape: self.shape,
+            brightness: self.brightness,
+            atlas_rect: self.atlas_rect,
+            hovered: self.hovered,
+        })
+    }
+}
+
+impl RenderUiSurface {
+    pub fn layer_sort_key(&self, ordinal: usize) -> LayerSortKey {
+        LayerSortKey::ui(self.sort_depth, ordinal)
+    }
+
+    pub fn layer_content(&self) -> LayerContent {
+        LayerContent::Ui(UiLayerContent {
+            kind: self.kind,
+            texture_size: self.texture_size,
+            upload: self.upload.clone(),
+        })
+    }
+}
+
+impl From<RenderLayer> for RenderOverlayPanel {
+    fn from(layer: RenderLayer) -> Self {
+        let RenderLayer {
+            pose,
+            size_meters,
+            opacity,
+            sort_key,
+            content,
+        } = layer;
+        match content {
+            LayerContent::Panel(panel) => Self {
+                id: panel.id,
+                screen_center_pose: pose,
+                size_meters,
+                shape: panel.shape,
+                opacity,
+                brightness: panel.brightness,
+                atlas_rect: panel.atlas_rect,
+                hovered: panel.hovered,
+                sort_depth: sort_key.sort_depth,
+            },
+            LayerContent::Ui(_) => unreachable!("UI content cannot become a desktop panel"),
+        }
+    }
+}
+
+impl From<RenderLayer> for RenderUiSurface {
+    fn from(layer: RenderLayer) -> Self {
+        let RenderLayer {
+            pose,
+            size_meters,
+            opacity,
+            sort_key,
+            content,
+        } = layer;
+        match content {
+            LayerContent::Ui(ui) => Self {
+                kind: ui.kind,
+                pose,
+                size_meters,
+                opacity,
+                texture_size: ui.texture_size,
+                upload: ui.upload,
+                sort_depth: sort_key.sort_depth,
+            },
+            LayerContent::Panel(_) => unreachable!("panel content cannot become a UI surface"),
+        }
+    }
+}
+
 fn keyboard_modifier(action: &KeyboardAction) -> Option<Modifier> {
     match action {
         KeyboardAction::ToggleShift => Some(Modifier::Shift),
@@ -150,6 +309,53 @@ pub enum UiSurfaceKind {
     Metrics,
     GlobalSettings,
     Notification,
+}
+
+impl UiSurfaceKind {
+    /// Every UI surface, in interaction (raycast priority) order.
+    pub const ALL: [UiSurfaceKind; 10] = [
+        UiSurfaceKind::WristWatch,
+        UiSurfaceKind::WristMenu,
+        UiSurfaceKind::Toolbar,
+        UiSurfaceKind::PanelSettings,
+        UiSurfaceKind::SourcePicker,
+        UiSurfaceKind::Keyboard,
+        UiSurfaceKind::Numpad,
+        UiSurfaceKind::Metrics,
+        UiSurfaceKind::GlobalSettings,
+        UiSurfaceKind::Notification,
+    ];
+
+    /// Historical render iteration order (wrist surfaces render after panel popovers so the wrist
+    /// menu can anchor its sort depth to the already-rendered watch; final submission order is
+    /// decided by the explicit layer sort keys).
+    pub const RENDER_ORDER: [UiSurfaceKind; 10] = [
+        UiSurfaceKind::Toolbar,
+        UiSurfaceKind::PanelSettings,
+        UiSurfaceKind::WristWatch,
+        UiSurfaceKind::WristMenu,
+        UiSurfaceKind::SourcePicker,
+        UiSurfaceKind::Keyboard,
+        UiSurfaceKind::Numpad,
+        UiSurfaceKind::Metrics,
+        UiSurfaceKind::GlobalSettings,
+        UiSurfaceKind::Notification,
+    ];
+
+    /// Motion channel spec used when a surface's channel is first created.
+    pub fn motion_spec(self) -> MotionSpec {
+        match self {
+            UiSurfaceKind::Toolbar => MotionSpec::CONTROL_RAIL,
+            UiSurfaceKind::PanelSettings
+            | UiSurfaceKind::WristMenu
+            | UiSurfaceKind::SourcePicker
+            | UiSurfaceKind::Metrics
+            | UiSurfaceKind::GlobalSettings => MotionSpec::POPOVER,
+            UiSurfaceKind::WristWatch => MotionSpec::WRIST_WATCH,
+            UiSurfaceKind::Keyboard | UiSurfaceKind::Numpad => MotionSpec::KEYBOARD,
+            UiSurfaceKind::Notification => MotionSpec::TOAST,
+        }
+    }
 }
 
 /// Tightly-packed RGBA8 sub-rectangle patch for incremental GPU texture updates.
@@ -195,20 +401,16 @@ pub fn sort_overlay_layers(
     panels: &[RenderOverlayPanel],
     ui_surfaces: &[RenderUiSurface],
 ) -> Vec<OrderedOverlayLayer> {
-    let mut items: Vec<(f32, u8, usize, OrderedOverlayLayer)> =
+    let mut items: Vec<(LayerSortKey, OrderedOverlayLayer)> =
         Vec::with_capacity(panels.len() + ui_surfaces.len());
     for (i, p) in panels.iter().enumerate() {
-        items.push((p.sort_depth, 0, i, OrderedOverlayLayer::Panel(i)));
+        items.push((p.layer_sort_key(i), OrderedOverlayLayer::Panel(i)));
     }
     for (i, s) in ui_surfaces.iter().enumerate() {
-        items.push((s.sort_depth, 1, i, OrderedOverlayLayer::Ui(i)));
+        items.push((s.layer_sort_key(i), OrderedOverlayLayer::Ui(i)));
     }
-    items.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| a.2.cmp(&b.2))
-    });
-    items.into_iter().map(|(_, _, _, layer)| layer).collect()
+    items.sort_by(|a, b| a.0.cmp_back_to_front(&b.0));
+    items.into_iter().map(|(_, layer)| layer).collect()
 }
 
 /// Canonicalizes a two-hand hover pair (deduplicated, sorted) so hand order never triggers
@@ -220,6 +422,11 @@ fn canonical_hover_pair(h: [Option<usize>; 2]) -> [Option<usize>; 2] {
         [None, Some(b)] => [Some(b), None],
         other => other,
     }
+}
+
+/// Stable signature for a canonical two-hand hover pair, used by per-surface dirty tracking.
+fn hovered_sig(h: [Option<usize>; 2]) -> u64 {
+    (h[0].map_or(999, |i| i as u64) << 16) | h[1].map_or(999, |i| i as u64)
 }
 
 /// Cached unhovered base buffer + active display buffer for O(1) incremental hover updates
@@ -401,6 +608,102 @@ struct ToolbarPlacement {
     sagitta: f32,
 }
 
+/// How a surface's back-to-front sort depth is derived. Most surfaces sort by their own animated
+/// pose distance; attached popovers stay just in front of their owning panel, and the wrist menu
+/// sits just in front of the wrist watch it opens from.
+#[derive(Clone, Copy, Debug)]
+enum SurfaceSortAnchor {
+    OwnPose,
+    Panel { id: OverlayId, bias: f32 },
+    AfterSurface { kind: UiSurfaceKind, bias: f32 },
+}
+
+/// One entry in the per-frame resolved surface table: visibility policy, base placement/size,
+/// owner and sort anchor for a single UI surface. Hit testing, rendering and the test/harness
+/// `ui_buttons` API all consume the same data instead of recomputing visibility and placement
+/// independently for every surface.
+#[derive(Clone, Copy, Debug)]
+struct SurfacePlacement {
+    kind: UiSurfaceKind,
+    /// Base pose before motion. `None` when the surface has never had a live placement (so the
+    /// renderer skips it, matching the old "no cached pose" guard).
+    pose: Option<Pose>,
+    size_meters: Vec2,
+    /// Owning panel for panel-attached surfaces (Toolbar / PanelSettings / SourcePicker).
+    owner: Option<OverlayId>,
+    /// Logical visibility policy (pinned / gaze / auto-hide / View Only already folded in).
+    want_open: bool,
+    /// Whether the laser should hit-test this surface this frame.
+    hit_test: bool,
+    /// Refresh the exit-animation pose cache from the live pose.
+    live_pose: bool,
+    /// Refresh the exit-animation size cache from the live size.
+    live_size: bool,
+    sort_anchor: SurfaceSortAnchor,
+}
+
+impl SurfacePlacement {
+    fn sort_depth(
+        &self,
+        head_pose: Pose,
+        animated_pose: Pose,
+        panel_depth: impl Fn(OverlayId) -> Option<f32>,
+        rendered_depth: impl Fn(UiSurfaceKind) -> Option<f32>,
+    ) -> f32 {
+        match self.sort_anchor {
+            SurfaceSortAnchor::OwnPose => animated_pose.position.distance(head_pose.position),
+            SurfaceSortAnchor::Panel { id, bias } => panel_depth(id)
+                .map_or_else(|| animated_pose.position.distance(head_pose.position), |d| d - bias),
+            SurfaceSortAnchor::AfterSurface { kind, bias } => rendered_depth(kind).map_or_else(
+                || animated_pose.position.distance(head_pose.position),
+                |d| d - bias,
+            ),
+        }
+    }
+}
+
+/// Typed button list for one UI surface. `OverlayManager::surface_buttons` is the single
+/// generation path used by interaction, rendering and the test/harness `ui_buttons` API, so a
+/// surface's buttons can no longer drift between those three call sites.
+enum SurfaceButtons {
+    Toolbar(Vec<UiButton<ToolbarAction>>),
+    PanelSettings(Vec<UiButton<SettingsAction>>),
+    WristWatch(Vec<UiButton<WristWatchAction>>),
+    WristMenu(Vec<UiButton<WristMenuAction>>),
+    SourcePicker(Vec<UiButton<PickerAction>>),
+    Key(Vec<UiButton<KeyAction>>),
+    Metrics(Vec<UiButton<MetricsAction>>),
+    GlobalSettings(Vec<UiButton<GlobalSettingsAction>>),
+    Notification,
+}
+
+/// Everything that belongs to one key surface (keyboard or numpad): open/closed state, pose,
+/// move-lock, cached button layout and the O(1) incremental hover pixel cache. Keyboard and numpad
+/// use the same runtime so surface-specific behavior can no longer drift between them.
+struct KeySurfaceRuntime {
+    open: bool,
+    hidden_by_toggle: bool,
+    pose: Pose,
+    move_locked: bool,
+    button_sig: u64,
+    buttons: Vec<UiButton<KeyAction>>,
+    pixel_cache: SurfacePixelCache,
+}
+
+impl KeySurfaceRuntime {
+    fn new() -> Self {
+        Self {
+            open: false,
+            hidden_by_toggle: false,
+            pose: Pose::IDENTITY,
+            move_locked: false,
+            button_sig: 0,
+            buttons: Vec::new(),
+            pixel_cache: SurfacePixelCache::default(),
+        }
+    }
+}
+
 /// Client-side overlay manager implementing the "Optical Slate" design system and interruptible
 /// `< 220 ms` ease-out spatial animations.
 pub struct OverlayManager {
@@ -408,9 +711,11 @@ pub struct OverlayManager {
     visible: bool,
     streaming_active: bool,
     supports_cylinder: bool,
+    device_max_atlas_resolution: UVec2,
+    device_max_fps: u32,
     max_atlas_resolution: UVec2,
     prefs: GlobalOverlayPrefs,
-    host_config: OverlayHostConfig,
+    host_config: SharedHostConfig,
     layout_store: LayoutStore,
     storage_dir: Option<PathBuf>,
     next_overlay_id: u32,
@@ -455,26 +760,16 @@ pub struct OverlayManager {
     settings_anchor_height_m: Option<(OverlayId, f32)>,
     picker_panel: Option<OverlayId>,
     picker_page: usize,
-    keyboard_open: bool,
-    keyboard_hidden_by_toggle: bool,
-    keyboard_pose: Pose,
-    keyboard_move_locked: bool,
+    /// Keyboard and numpad share one runtime; see `KeySurface::ALL`.
+    key_surfaces: [KeySurfaceRuntime; 2],
+    /// Pitching applied to both key surfaces while grabbing.
     keyboard_tilt_rad: f32,
-    numpad_open: bool,
-    numpad_hidden_by_toggle: bool,
-    numpad_pose: Pose,
-    numpad_move_locked: bool,
     /// Physical-keyboard-like key/modifier state mirrored onto the host (VR keyboard + numpad).
     vkeys: VirtualKeyboard,
     last_sent_volume: f32,
-
-    // Cached button layouts + O(1) incremental hover pixel caches (zero alloc on 216Hz raycast)
-    cached_kb_sig: u64,
-    cached_kb_buttons: Vec<UiButton<KeyboardAction>>,
-    kb_pixel_cache: SurfacePixelCache,
-    cached_np_sig: u64,
-    cached_np_buttons: Vec<UiButton<NumpadAction>>,
-    np_pixel_cache: SurfacePixelCache,
+    /// Set when the user changes the live telemetry rate; the frontend forwards it to the host
+    /// through the generic control channel.
+    pending_metrics_interval_ms: Option<u32>,
 
     // Interruptible GPU-composited motion channels & cached exit poses/sizes
     ui_motion: HashMap<UiSurfaceKind, MotionChannel>,
@@ -484,14 +779,9 @@ pub struct OverlayManager {
 
     // Dirty tracking for zero-cost idle UI Quad textures
     hovered_ui: [Option<(UiSurfaceKind, Option<usize>)>; 2],
-    last_toolbar_sig: u64,
-    last_settings_sig: u64,
-    last_wrist_sig: u64,
-    last_wrist_menu_sig: u64,
-    last_picker_sig: u64,
-    last_metrics_sig: u64,
-    last_global_settings_sig: u64,
-    last_notif_id: Option<u64>,
+    /// Last rasterization signature per surface (one keyed cache instead of per-surface fields).
+    surface_sigs: HashMap<UiSurfaceKind, u64>,
+    last_notif_ids: Vec<u64>,
 
     // Interaction state
     input_mask: InputMaskState,
@@ -518,24 +808,55 @@ pub struct OverlayManager {
 }
 
 impl OverlayManager {
+    /// `max_atlas_resolution` and `max_fps` are the device's hard capabilities. The host settings
+    /// can only reduce them; they are never allowed to raise them past the device limit.
     pub fn new(
         supports_cylinder: bool,
         max_atlas_resolution: UVec2,
         max_fps: u32,
         storage_dir: Option<PathBuf>,
     ) -> Self {
-        let layout_store = storage_dir
+        let mut load_error = None;
+        let layout_store = match storage_dir
             .as_deref()
             .map(storage::load_layout_store)
-            .unwrap_or_default();
+        {
+            Some(Ok(store)) => store,
+            Some(Err(e)) => {
+                load_error = Some(e);
+                LayoutStore::default()
+            }
+            None => LayoutStore::default(),
+        };
         let (saved_panels, saved_extras) = layout_store
             .get_slot(layout_store.active_slot)
             .unwrap_or_default();
-        let saved_prefs = storage_dir
+        let saved_prefs = match storage_dir
             .as_deref()
-            .and_then(storage::load_prefs)
-            .unwrap_or_else(|| GlobalOverlayPrefs::new(max_fps, supports_cylinder));
-        let host_config = OverlayHostConfig::new(saved_prefs.max_fps);
+            .map(storage::load_prefs)
+        {
+            Some(Ok(Some(prefs))) => prefs,
+            Some(Ok(None)) | None => {
+                GlobalOverlayPrefs::new(SharedHostConfig::default().max_fps, supports_cylinder)
+            }
+            Some(Err(e)) => {
+                if load_error.is_none() {
+                    load_error = Some(e);
+                }
+                GlobalOverlayPrefs::new(SharedHostConfig::default().max_fps, supports_cylinder)
+            }
+        };
+        let host_config = SharedHostConfig::default();
+        let effective_max_atlas_resolution = UVec2::new(
+            host_config
+                .max_atlas_resolution
+                .x
+                .min(max_atlas_resolution.x),
+            host_config
+                .max_atlas_resolution
+                .y
+                .min(max_atlas_resolution.y),
+        );
         let next_overlay_id = saved_panels
             .iter()
             .map(|p| p.id.0)
@@ -544,25 +865,20 @@ impl OverlayManager {
             .saturating_add(1);
         let focused_panel = saved_panels.first().map(|p| p.id);
 
-        let mut ui_motion = HashMap::new();
-        ui_motion.insert(UiSurfaceKind::Toolbar, MotionChannel::new(MotionSpec::CONTROL_RAIL));
-        ui_motion.insert(UiSurfaceKind::PanelSettings, MotionChannel::new(MotionSpec::POPOVER));
-        ui_motion.insert(UiSurfaceKind::WristWatch, MotionChannel::new(MotionSpec::WRIST_WATCH));
-        ui_motion.insert(UiSurfaceKind::WristMenu, MotionChannel::new(MotionSpec::POPOVER));
-        ui_motion.insert(UiSurfaceKind::SourcePicker, MotionChannel::new(MotionSpec::POPOVER));
-        ui_motion.insert(UiSurfaceKind::Keyboard, MotionChannel::new(MotionSpec::KEYBOARD));
-        ui_motion.insert(UiSurfaceKind::Numpad, MotionChannel::new(MotionSpec::KEYBOARD));
-        ui_motion.insert(UiSurfaceKind::Metrics, MotionChannel::new(MotionSpec::POPOVER));
-        ui_motion.insert(UiSurfaceKind::GlobalSettings, MotionChannel::new(MotionSpec::POPOVER));
-        ui_motion.insert(UiSurfaceKind::Notification, MotionChannel::new(MotionSpec::TOAST));
+        let ui_motion = UiSurfaceKind::ALL
+            .iter()
+            .map(|&kind| (kind, MotionChannel::new(kind.motion_spec())))
+            .collect();
 
         let initial_metrics_ms = saved_prefs.telemetry_refresh_rate.interval_ms();
-        Self {
+        let mut manager = Self {
             session_start: Instant::now(),
             visible: false,
             streaming_active: false,
             supports_cylinder,
-            max_atlas_resolution,
+            device_max_atlas_resolution: max_atlas_resolution,
+            device_max_fps: max_fps.max(1),
+            max_atlas_resolution: effective_max_atlas_resolution,
             prefs: saved_prefs,
             host_config,
             layout_store,
@@ -600,36 +916,17 @@ impl OverlayManager {
             settings_anchor_height_m: None,
             picker_panel: None,
             picker_page: 0,
-            keyboard_open: false,
-            keyboard_hidden_by_toggle: false,
-            keyboard_pose: Pose::IDENTITY,
-            keyboard_move_locked: false,
+            key_surfaces: std::array::from_fn(|_| KeySurfaceRuntime::new()),
             keyboard_tilt_rad: 0.0,
-            numpad_open: false,
-            numpad_hidden_by_toggle: false,
-            numpad_pose: Pose::IDENTITY,
-            numpad_move_locked: false,
             vkeys: VirtualKeyboard::new(),
             last_sent_volume: -1.0,
-            cached_kb_sig: 0,
-            cached_kb_buttons: Vec::new(),
-            kb_pixel_cache: SurfacePixelCache::default(),
-            cached_np_sig: 0,
-            cached_np_buttons: Vec::new(),
-            np_pixel_cache: SurfacePixelCache::default(),
             ui_motion,
             last_ui_poses: HashMap::new(),
             last_ui_sizes: HashMap::new(),
             reticle_press: [TactilePress::new(); 2],
             hovered_ui: [None; 2],
-            last_toolbar_sig: 0,
-            last_settings_sig: 0,
-            last_wrist_sig: 0,
-            last_wrist_menu_sig: 0,
-            last_picker_sig: 0,
-            last_metrics_sig: 0,
-            last_global_settings_sig: 0,
-            last_notif_id: None,
+            surface_sigs: HashMap::new(),
+            last_notif_ids: Vec::new(),
             input_mask: InputMaskState::new(),
             prev_primary: [false; 2],
             prev_secondary: [false; 2],
@@ -644,16 +941,20 @@ impl OverlayManager {
             hovered_panel: [None; 2],
             pending_packets: vec![
                 OverlayClientPacket::RequestSources,
-                OverlayClientPacket::SetMetricsIntervalMs(initial_metrics_ms),
             ],
+            pending_metrics_interval_ms: Some(initial_metrics_ms),
             pending_feedback: Vec::new(),
             last_hover_feedback: [None; 2],
             last_slider_detent: [None; 2],
-            last_error: None,
+            last_error: load_error,
             layout_feedback: None,
             global_slider_dirty: false,
             scale_request_pending: false,
+        };
+        if let Some(error) = manager.last_error.clone() {
+            manager.push_local_notification("ALVR Overlay", "Overlay Error", &error);
         }
+        manager
     }
 
     /// Returns the display-scale adjustment state reported by the host for `panel`'s source.
@@ -666,6 +967,20 @@ impl OverlayManager {
 
     pub fn is_visible(&self) -> bool {
         self.visible
+    }
+
+    /// Records an error and shows it as a local toast so failures are visible inside VR.
+    fn report_error(&mut self, message: impl Into<String>) {
+        let message = message.into();
+        if self.last_error.as_deref() == Some(message.as_str()) {
+            return;
+        }
+        self.last_error = Some(message.clone());
+        self.push_local_notification("ALVR Overlay", "Overlay Error", &message);
+    }
+
+    pub fn atlas_layout_version(&self) -> Option<u64> {
+        self.atlas_layout.as_ref().map(|layout| layout.layout_version)
     }
 
     /// Drains queued haptic and sound feedback events emitted since the last call.
@@ -709,9 +1024,6 @@ impl OverlayManager {
             },
             Instant::now(),
         ));
-        while self.notifications.len() > MAX_NOTIFICATIONS {
-            self.notifications.pop_front();
-        }
     }
 
     fn watch_size_m(&self) -> Vec2 {
@@ -722,16 +1034,23 @@ impl OverlayManager {
         WRIST_MENU_SIZE_M * self.prefs.wrist_scale.clamp(0.8, 1.3)
     }
 
-    fn keyboard_size_m(&self) -> Vec2 {
-        let base = match self.prefs.keyboard_mode {
-            KeyboardMode::Compact => KEYBOARD_COMPACT_SIZE_M,
-            KeyboardMode::FullSize => KEYBOARD_FULL_SIZE_M,
-        };
-        base * self.prefs.keyboard_scale.clamp(0.75, 1.3)
+    fn key_surface(&self, surface: KeySurface) -> &KeySurfaceRuntime {
+        &self.key_surfaces[surface.index()]
     }
 
-    fn numpad_size_m(&self) -> Vec2 {
-        NUMPAD_SIZE_M * self.prefs.keyboard_scale.clamp(0.75, 1.3)
+    fn key_surface_mut(&mut self, surface: KeySurface) -> &mut KeySurfaceRuntime {
+        &mut self.key_surfaces[surface.index()]
+    }
+
+    fn key_surface_size_m(&self, surface: KeySurface) -> Vec2 {
+        let base = match surface {
+            KeySurface::Keyboard => match self.prefs.keyboard_mode {
+                KeyboardMode::Compact => KEYBOARD_COMPACT_SIZE_M,
+                KeyboardMode::FullSize => KEYBOARD_FULL_SIZE_M,
+            },
+            KeySurface::Numpad => NUMPAD_SIZE_M,
+        };
+        base * self.prefs.keyboard_scale.clamp(0.75, 1.3)
     }
 
     fn voice_status_hash(&self) -> u64 {
@@ -750,49 +1069,66 @@ impl OverlayManager {
         }
     }
 
-    fn keyboard_base_sig(&self) -> u64 {
-        hash_values(&[
-            self.prefs.keyboard_mode as u64,
-            self.prefs.keyboard_layout as u64,
-            self.vkeys.indicator_hash(),
-            self.keyboard_move_locked as u64,
-            self.numpad_open as u64,
-            self.voice_status_hash(),
-        ])
+    fn key_surface_base_sig(&self, surface: KeySurface) -> u64 {
+        match surface {
+            KeySurface::Keyboard => hash_values(&[
+                self.prefs.keyboard_mode as u64,
+                self.prefs.keyboard_layout as u64,
+                self.vkeys.indicator_hash(),
+                self.key_surface(KeySurface::Keyboard).move_locked as u64,
+                self.key_surface(KeySurface::Numpad).open as u64,
+                self.voice_status_hash(),
+            ]),
+            KeySurface::Numpad => hash_values(&[
+                0x4E50,
+                self.key_surface(KeySurface::Numpad).move_locked as u64,
+            ]),
+        }
     }
 
-    fn ensure_keyboard_buttons(&mut self) -> u64 {
-        let sig = self.keyboard_base_sig();
-        if sig != self.cached_kb_sig || self.cached_kb_buttons.is_empty() {
-            self.cached_kb_sig = sig;
-            self.cached_kb_buttons = build_keyboard_buttons(
-                self.prefs.keyboard_mode,
-                self.prefs.keyboard_layout,
-                self.modifier_indicators(),
-                self.keyboard_move_locked,
-                self.numpad_open,
+    /// Snapshot of the buttons for `surface` using the same generation path as the renderer,
+    /// without mutating the cache (used by the read-only test/harness API).
+    fn key_surface_buttons_snapshot(&self, surface: KeySurface) -> Vec<UiButton<KeyAction>> {
+        build_key_buttons(surface, &self.key_surface_params(surface))
+    }
+
+    fn key_surface_params(&self, surface: KeySurface) -> KeySurfaceParams<'_> {
+        match surface {
+            KeySurface::Keyboard => KeySurfaceParams {
+                mode: self.prefs.keyboard_mode,
+                layout: self.prefs.keyboard_layout,
+                mods: self.modifier_indicators(),
+                move_locked: self.key_surface(KeySurface::Keyboard).move_locked,
+                numpad_open: self.key_surface(KeySurface::Numpad).open,
+                voice_status: &self.voice_status,
+            },
+            KeySurface::Numpad => KeySurfaceParams::numpad(
+                self.key_surface(KeySurface::Numpad).move_locked,
                 &self.voice_status,
-            );
+            ),
+        }
+    }
+
+    fn ensure_key_surface_buttons(&mut self, surface: KeySurface) -> u64 {
+        let sig = self.key_surface_base_sig(surface);
+        let buttons_dirty = {
+            let rt = self.key_surface(surface);
+            sig != rt.button_sig || rt.buttons.is_empty()
+        };
+        if buttons_dirty {
+            let buttons = self.key_surface_buttons_snapshot(surface);
+            let rt = self.key_surface_mut(surface);
+            rt.button_sig = sig;
+            rt.buttons = buttons;
         }
         sig
     }
 
-    fn numpad_base_sig(&self) -> u64 {
-        hash_values(&[0x4E50, self.numpad_move_locked as u64])
-    }
-
-    fn ensure_numpad_buttons(&mut self) -> u64 {
-        let sig = self.numpad_base_sig();
-        if sig != self.cached_np_sig || self.cached_np_buttons.is_empty() {
-            self.cached_np_sig = sig;
-            self.cached_np_buttons = build_numpad_buttons(self.numpad_move_locked);
-        }
-        sig
-    }
-
-    fn persist_prefs(&self) {
+    fn persist_prefs(&mut self) {
         if let Some(dir) = &self.storage_dir {
-            let _ = storage::save_prefs(dir, &self.prefs);
+            if let Err(e) = storage::save_prefs(dir, &self.prefs) {
+                self.report_error(e);
+            }
         }
     }
 
@@ -800,9 +1136,15 @@ impl OverlayManager {
         self.host_config.max_fps = self.prefs.max_fps;
         self.host_config.notifications_enabled = self.prefs.notifications_enabled;
         self.pending_packets
-            .push(OverlayClientPacket::UpdateHostConfig(
-                self.host_config.clone(),
-            ));
+            .push(OverlayClientPacket::UpdateSharedHostConfig {
+                max_fps: self.prefs.max_fps,
+                notifications_enabled: self.prefs.notifications_enabled,
+            });
+    }
+
+    /// Effective frame-rate cap: the host setting intersected with the device limit.
+    fn effective_max_fps(&self) -> u32 {
+        self.prefs.max_fps.min(self.device_max_fps).max(1)
     }
 
     fn layout_feedback_state(&self, now: Instant) -> Option<LayoutSlotFeedback> {
@@ -946,7 +1288,7 @@ impl OverlayManager {
         let ch = self
             .ui_motion
             .entry(kind)
-            .or_insert_with(|| MotionChannel::new(MotionSpec::POPOVER));
+            .or_insert_with(|| MotionChannel::new(kind.motion_spec()));
         if reduced {
             ch.snap(want_open, now);
             (ch.eased(), want_open, ch.spec())
@@ -956,24 +1298,35 @@ impl OverlayManager {
         }
     }
 
-    fn source_labels_for(&self, source_id: &CaptureSourceId) -> (String, String) {
-        if let Some(info) = self.available_sources.iter().find(|s| &s.id == source_id) {
-            let tag = match info.id {
-                CaptureSourceId::Window { .. } => "Window".into(),
-                CaptureSourceId::Monitor { .. } if info.is_primary => "Primary".into(),
-                CaptureSourceId::Monitor { .. } => format!("{}p", info.resolution.y),
+    fn source_labels_for(&self, panel: &OverlayPanelConfig) -> (String, String) {
+        if let Some(info) = self
+            .available_sources
+            .iter()
+            .find(|s| s.id == panel.source_id)
+        {
+            let tag = match info.kind {
+                CaptureSourceKind::Window => "Window".into(),
+                CaptureSourceKind::Monitor if info.is_primary => "Primary".into(),
+                CaptureSourceKind::Monitor => format!("{}p", info.resolution.y),
             };
             return (info.title.clone(), tag);
         }
-        match source_id {
-            CaptureSourceId::Monitor { index, .. } => (format!("Display {}", index + 1), "Monitor".into()),
-            CaptureSourceId::Window { hwnd } => (format!("Window 0x{hwnd:X}"), "Window".into()),
-        }
+        let title = if panel.source_title.is_empty() {
+            format!("Source {:X}", panel.source_id.0)
+        } else {
+            panel.source_title.clone()
+        };
+        (title, "Unavailable".into())
     }
 
     pub fn handle_server_packet(&mut self, packet: OverlayServerPacket, head_pose: Pose) {
         match packet {
             OverlayServerPacket::AvailableSources(sources) => {
+                for panel in &mut self.panels {
+                    if let Some(info) = sources.iter().find(|s| s.id == panel.source_id) {
+                        panel.source_title = info.title.clone();
+                    }
+                }
                 // The host answers scale/resize requests with fresh sources.
                 self.scale_request_pending = false;
                 self.available_sources = sources;
@@ -990,16 +1343,25 @@ impl OverlayManager {
                 self.system_status = status;
             }
             OverlayServerPacket::HostConfig(cfg) => {
-                let fps_changed = self.prefs.max_fps != cfg.max_fps;
-                let res_changed = cfg.max_atlas_resolution.x >= 160
-                    && cfg.max_atlas_resolution.y >= 160
-                    && self.max_atlas_resolution != cfg.max_atlas_resolution;
+                let previous_effective_fps = self.effective_max_fps();
+                let effective_resolution = UVec2::new(
+                    cfg.max_atlas_resolution
+                        .x
+                        .min(self.device_max_atlas_resolution.x),
+                    cfg.max_atlas_resolution
+                        .y
+                        .min(self.device_max_atlas_resolution.y),
+                );
+                let res_changed = effective_resolution.x >= 160
+                    && effective_resolution.y >= 160
+                    && self.max_atlas_resolution != effective_resolution;
                 if res_changed {
-                    self.max_atlas_resolution = cfg.max_atlas_resolution;
+                    self.max_atlas_resolution = effective_resolution;
                 }
                 self.host_config = cfg.clone();
                 self.prefs.max_fps = cfg.max_fps;
                 self.prefs.notifications_enabled = cfg.notifications_enabled;
+                let fps_changed = previous_effective_fps != self.effective_max_fps();
                 self.persist_prefs();
                 if (fps_changed || res_changed) && self.streaming_active {
                     self.sync_active_tiles();
@@ -1008,32 +1370,35 @@ impl OverlayManager {
             OverlayServerPacket::VoiceStatus(status) => {
                 self.voice_status = status;
             }
-            OverlayServerPacket::StreamMetrics(snap) => {
-                self.latest_metrics = snap;
-                self.latency_history.push_back(snap.total_latency_ms);
-                while self.latency_history.len() > METRICS_HISTORY_LEN {
-                    self.latency_history.pop_front();
-                }
-                self.fps_history.push_back(snap.client_fps);
-                while self.fps_history.len() > METRICS_HISTORY_LEN {
-                    self.fps_history.pop_front();
-                }
-            }
             OverlayServerPacket::Notification(notif) => {
                 if self.prefs.notifications_enabled {
                     self.notifications.push_back((notif, Instant::now()));
-                    while self.notifications.len() > MAX_NOTIFICATIONS {
-                        self.notifications.pop_front();
-                    }
                     self.emit_feedback(UiFeedbackCue::Notification, None);
                 }
             }
             OverlayServerPacket::Error(msg) => {
                 self.scale_request_pending = false;
-                self.last_error = Some(msg);
+                self.report_error(msg);
             }
             OverlayServerPacket::DecoderConfig(_) => {}
         }
+    }
+
+    pub fn handle_stream_metrics(&mut self, snapshot: StreamMetricsSnapshot) {
+        self.latest_metrics = snapshot;
+        self.latency_history.push_back(snapshot.total_latency_ms);
+        while self.latency_history.len() > METRICS_HISTORY_LEN {
+            self.latency_history.pop_front();
+        }
+        self.fps_history.push_back(snapshot.client_fps);
+        while self.fps_history.len() > METRICS_HISTORY_LEN {
+            self.fps_history.pop_front();
+        }
+    }
+
+    /// Returns the requested live-telemetry interval when it has changed since the last call.
+    pub fn take_metrics_interval_request(&mut self) -> Option<u32> {
+        self.pending_metrics_interval_ms.take()
     }
 
     fn add_primary_panel(&mut self, head_pose: Pose) -> bool {
@@ -1063,6 +1428,7 @@ impl OverlayManager {
         self.panels.push(OverlayPanelConfig {
             id,
             source_id: primary.id,
+            source_title: primary.title.clone(),
             anchor: OverlayAnchor::World,
             local_pose: pose,
             width_meters: self.prefs.default_width_m,
@@ -1091,11 +1457,11 @@ impl OverlayManager {
             if std::mem::take(&mut self.global_settings_hidden_by_toggle) {
                 self.global_settings_open = true;
             }
-            if std::mem::take(&mut self.keyboard_hidden_by_toggle) {
-                self.keyboard_open = true;
-            }
-            if std::mem::take(&mut self.numpad_hidden_by_toggle) {
-                self.numpad_open = true;
+            for surface in KeySurface::ALL {
+                let rt = self.key_surface_mut(surface);
+                if std::mem::take(&mut rt.hidden_by_toggle) {
+                    rt.open = true;
+                }
             }
             if self.panels.is_empty() {
                 self.add_primary_panel(head_pose);
@@ -1113,13 +1479,12 @@ impl OverlayManager {
             self.release_held_keys();
             self.close_panel_popovers();
             if self.prefs.keyboard_auto_hide {
-                if self.keyboard_open {
-                    self.keyboard_open = false;
-                    self.keyboard_hidden_by_toggle = true;
-                }
-                if self.numpad_open {
-                    self.numpad_open = false;
-                    self.numpad_hidden_by_toggle = true;
+                for surface in KeySurface::ALL {
+                    let rt = self.key_surface_mut(surface);
+                    if rt.open {
+                        rt.open = false;
+                        rt.hidden_by_toggle = true;
+                    }
                 }
             }
             if self.global_settings_open {
@@ -1170,7 +1535,7 @@ impl OverlayManager {
             .push(OverlayClientPacket::SetActiveTiles {
                 tiles,
                 max_atlas_resolution: self.max_atlas_resolution,
-                max_fps: self.prefs.max_fps,
+                max_fps: self.effective_max_fps(),
             });
     }
 
@@ -1363,6 +1728,210 @@ impl OverlayManager {
         self.wrist_visible_until.is_some_and(|until| now <= until)
     }
 
+    /// Resolves every UI surface's visibility policy, base placement/size and sort anchor once.
+    ///
+    /// This is the single source of truth consumed by the interaction raycast, the renderer, and
+    /// the read-only `ui_buttons` test/harness API. The order matches the historical raycast
+    /// priority (wrist surfaces first, then panel-attached popovers, key surfaces and panels).
+    fn resolve_surfaces(
+        &self,
+        now: Instant,
+        head_pose: Pose,
+        left_wrist: Option<Pose>,
+        right_wrist: Option<Pose>,
+    ) -> Vec<SurfacePlacement> {
+        let toolbar_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
+        let settings_info = self.settings_popover_pose(head_pose, left_wrist, right_wrist);
+        let picker_info = self.picker_popover_pose(head_pose, left_wrist, right_wrist);
+        let watch_pose_live = self.wrist_watch_pose(head_pose, left_wrist, right_wrist);
+        let want_watch = self.wrist_watch_wanted(now) && watch_pose_live.is_some();
+        let wmenu_pose = watch_pose_live.map(|wp| self.wrist_menu_pose(wp));
+        let want_wmenu = want_watch && self.wrist_menu_open;
+        let kb_open = self.key_surface(KeySurface::Keyboard).open;
+        let np_open = self.key_surface(KeySurface::Numpad).open;
+        let kb_pose_now = self.key_surface(KeySurface::Keyboard).pose;
+        let np_pose_now = self.key_surface(KeySurface::Numpad).pose;
+        let kb_size = self.key_surface_size_m(KeySurface::Keyboard)
+            * ui_distance_scale(kb_pose_now.position, head_pose.position);
+        let np_size = self.key_surface_size_m(KeySurface::Numpad)
+            * ui_distance_scale(np_pose_now.position, head_pose.position);
+        let metrics_shown = self.metrics_open && (self.visible || self.metrics_pinned);
+        let gs_open = self.global_settings_open;
+        let metrics_size = METRICS_SIZE_M
+            * ui_distance_scale(self.metrics_pose.position, head_pose.position);
+        let gs_size = GLOBAL_SETTINGS_SIZE_M
+            * ui_distance_scale(self.global_settings_pose.position, head_pose.position);
+        let has_notifications = !self.notifications.is_empty();
+        let watch_size = self.watch_size_m();
+        let wmenu_size = self.wrist_menu_size_m();
+
+        let cached_pose = |kind: UiSurfaceKind| self.last_ui_poses.get(&kind).copied();
+        let cached_size = |kind: UiSurfaceKind| self.last_ui_sizes.get(&kind).copied();
+
+        let mut out = Vec::with_capacity(10);
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::WristWatch,
+            pose: watch_pose_live.or_else(|| cached_pose(UiSurfaceKind::WristWatch)),
+            size_meters: watch_size,
+            owner: None,
+            want_open: want_watch,
+            hit_test: want_watch,
+            live_pose: watch_pose_live.is_some(),
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::OwnPose,
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::WristMenu,
+            pose: wmenu_pose.or_else(|| cached_pose(UiSurfaceKind::WristMenu)),
+            size_meters: wmenu_size,
+            owner: None,
+            want_open: want_wmenu,
+            hit_test: want_wmenu,
+            live_pose: watch_pose_live.is_some(),
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::AfterSurface {
+                kind: UiSurfaceKind::WristWatch,
+                bias: 0.01,
+            },
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::Toolbar,
+            pose: toolbar_info
+                .map(|tb| tb.pose)
+                .or_else(|| cached_pose(UiSurfaceKind::Toolbar)),
+            size_meters: toolbar_info
+                .map(|tb| tb.size)
+                .or_else(|| cached_size(UiSurfaceKind::Toolbar))
+                .unwrap_or(TOOLBAR_SIZE_M),
+            owner: toolbar_info.map(|tb| tb.panel_id),
+            want_open: toolbar_info.is_some(),
+            hit_test: toolbar_info.is_some(),
+            live_pose: toolbar_info.is_some(),
+            live_size: toolbar_info.is_some(),
+            sort_anchor: match toolbar_info {
+                Some(tb) => SurfaceSortAnchor::Panel {
+                    id: tb.panel_id,
+                    bias: 0.01,
+                },
+                None => SurfaceSortAnchor::OwnPose,
+            },
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::PanelSettings,
+            pose: settings_info
+                .map(|(_, p, _)| p)
+                .or_else(|| cached_pose(UiSurfaceKind::PanelSettings)),
+            size_meters: settings_info
+                .map(|(_, _, sz)| sz)
+                .or_else(|| cached_size(UiSurfaceKind::PanelSettings))
+                .unwrap_or(SETTINGS_SIZE_M),
+            owner: settings_info.map(|(id, _, _)| id),
+            want_open: settings_info.is_some(),
+            hit_test: settings_info.is_some(),
+            live_pose: settings_info.is_some(),
+            live_size: settings_info.is_some(),
+            sort_anchor: match settings_info {
+                Some((id, _, _)) => SurfaceSortAnchor::Panel { id, bias: 0.02 },
+                None => SurfaceSortAnchor::OwnPose,
+            },
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::SourcePicker,
+            pose: picker_info
+                .map(|(_, p, _)| p)
+                .or_else(|| cached_pose(UiSurfaceKind::SourcePicker)),
+            size_meters: picker_info
+                .map(|(_, _, sz)| sz)
+                .or_else(|| cached_size(UiSurfaceKind::SourcePicker))
+                .unwrap_or(PICKER_SIZE_M),
+            owner: picker_info.map(|(id, _, _)| id),
+            want_open: picker_info.is_some(),
+            hit_test: picker_info.is_some(),
+            live_pose: picker_info.is_some(),
+            live_size: picker_info.is_some(),
+            sort_anchor: match picker_info {
+                Some((id, _, _)) => SurfaceSortAnchor::Panel { id, bias: 0.02 },
+                None => SurfaceSortAnchor::OwnPose,
+            },
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::Keyboard,
+            pose: if kb_open {
+                Some(kb_pose_now)
+            } else {
+                cached_pose(UiSurfaceKind::Keyboard)
+            },
+            size_meters: kb_size,
+            owner: None,
+            want_open: kb_open,
+            hit_test: kb_open,
+            live_pose: kb_open,
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::OwnPose,
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::Numpad,
+            pose: if np_open {
+                Some(np_pose_now)
+            } else {
+                cached_pose(UiSurfaceKind::Numpad)
+            },
+            size_meters: np_size,
+            owner: None,
+            want_open: np_open,
+            hit_test: np_open,
+            live_pose: np_open,
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::OwnPose,
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::Metrics,
+            pose: if metrics_shown {
+                Some(self.metrics_pose)
+            } else {
+                cached_pose(UiSurfaceKind::Metrics)
+            },
+            size_meters: metrics_size,
+            owner: None,
+            want_open: metrics_shown,
+            hit_test: metrics_shown,
+            live_pose: metrics_shown,
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::OwnPose,
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::GlobalSettings,
+            pose: if gs_open {
+                Some(self.global_settings_pose)
+            } else {
+                cached_pose(UiSurfaceKind::GlobalSettings)
+            },
+            size_meters: gs_size,
+            owner: None,
+            want_open: gs_open,
+            hit_test: gs_open,
+            live_pose: gs_open,
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::OwnPose,
+        });
+        out.push(SurfacePlacement {
+            kind: UiSurfaceKind::Notification,
+            pose: if has_notifications {
+                Some(self.notification_pose(head_pose))
+            } else {
+                cached_pose(UiSurfaceKind::Notification)
+            },
+            size_meters: self.notif_size_m(),
+            owner: None,
+            want_open: has_notifications,
+            hit_test: false,
+            live_pose: has_notifications,
+            live_size: false,
+            sort_anchor: SurfaceSortAnchor::OwnPose,
+        });
+        out
+    }
+
     /// Updates interaction state at `stream_input_loop` cadence and returns:
     /// `(filtered_buttons_for_steamvr, outgoing_overlay_packets)`.
     pub fn update_interaction(
@@ -1553,11 +2122,12 @@ impl OverlayManager {
                         }
                     }
                     GrabTarget::Keyboard | GrabTarget::Numpad => {
-                        let target_pose = if matches!(grab.target, GrabTarget::Keyboard) {
-                            &mut self.keyboard_pose
+                        let surface = if matches!(grab.target, GrabTarget::Keyboard) {
+                            KeySurface::Keyboard
                         } else {
-                            &mut self.numpad_pose
+                            KeySurface::Numpad
                         };
+                        let target_pose = &mut self.key_surfaces[surface.index()].pose;
 
                         // Mode A: Single-Handed Grip + Trigger forward/back scale
                         if hand.primary_click {
@@ -1648,27 +2218,7 @@ impl OverlayManager {
 
         // 4. Raycast each hand against interactive UI surfaces and desktop panels
         let mut captured = [false; 2];
-        let watch_size = self.watch_size_m();
-        let wmenu_size = self.wrist_menu_size_m();
-        let kb_size = self.keyboard_size_m()
-            * ui_distance_scale(self.keyboard_pose.position, head_pose.position);
-        let np_size = self.numpad_size_m()
-            * ui_distance_scale(self.numpad_pose.position, head_pose.position);
-        let metrics_size = METRICS_SIZE_M
-            * ui_distance_scale(self.metrics_pose.position, head_pose.position);
-        let gs_size = GLOBAL_SETTINGS_SIZE_M
-            * ui_distance_scale(self.global_settings_pose.position, head_pose.position);
-        let wrist_pose = self
-            .wrist_watch_wanted(now)
-            .then(|| self.wrist_watch_pose(head_pose, left_wrist, right_wrist))
-            .flatten();
-        let wrist_menu_pose = wrist_pose
-            .filter(|_| self.wrist_menu_open)
-            .map(|wp| self.wrist_menu_pose(wp));
-        let toolbar_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
-        let settings_info = self.settings_popover_pose(head_pose, left_wrist, right_wrist);
-        let picker_info = self.picker_popover_pose(head_pose, left_wrist, right_wrist);
-        let metrics_shown = self.metrics_open && (self.visible || self.metrics_pinned);
+        let placements = self.resolve_surfaces(now, head_pose, left_wrist, right_wrist);
 
         for (hand_idx, hand) in hands.iter().enumerate() {
             let side = if hand_idx == 0 {
@@ -1730,14 +2280,10 @@ impl OverlayManager {
                 self.last_slider_detent[hand_idx] = None;
             }
             if primary_now && let Some(active) = self.active_ui_slider[hand_idx] {
-                let surface_geom = match active.surface {
-                    UiSurfaceKind::PanelSettings => settings_info.map(|(_, p, sz)| (p, sz)),
-                    UiSurfaceKind::WristMenu => wrist_menu_pose.map(|p| (p, wmenu_size)),
-                    UiSurfaceKind::GlobalSettings if self.global_settings_open => {
-                        Some((self.global_settings_pose, gs_size))
-                    }
-                    _ => None,
-                };
+                let surface_geom = placements
+                    .iter()
+                    .find(|p| p.kind == active.surface && p.want_open)
+                    .and_then(|p| p.pose.map(|pose| (pose, p.size_meters)));
                 if let Some((surf_pose, surf_size)) = surface_geom
                     && let Some(hit) = intersect_ray_quad_plane(ray, surf_pose, surf_size)
                 {
@@ -1780,62 +2326,22 @@ impl OverlayManager {
                 }
             }
 
-            // Interactive UI surfaces
-            if let Some(wp) = wrist_pose
-                && let Some(hit) = intersect_ray_quad(ray, wp, watch_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::WristWatch, hit));
-            }
-            if let Some(wmp) = wrist_menu_pose
-                && let Some(hit) = intersect_ray_quad(ray, wmp, wmenu_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::WristMenu, hit));
-            }
-            if let Some(tb) = toolbar_info
-                && let Some(hit) = intersect_ray_quad(ray, tb.pose, tb.size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::Toolbar, hit));
-            }
-            if let Some((_, sp, set_size)) = settings_info
-                && let Some(hit) = intersect_ray_quad(ray, sp, set_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::PanelSettings, hit));
-            }
-            if let Some((_, pp, pick_size)) = picker_info
-                && let Some(hit) = intersect_ray_quad(ray, pp, pick_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::SourcePicker, hit));
-            }
-            if self.keyboard_open
-                && let Some(hit) = intersect_ray_quad(ray, self.keyboard_pose, kb_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::Keyboard, hit));
-            }
-            if self.numpad_open
-                && let Some(hit) = intersect_ray_quad(ray, self.numpad_pose, np_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::Numpad, hit));
-            }
-            if metrics_shown
-                && let Some(hit) = intersect_ray_quad(ray, self.metrics_pose, metrics_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::Metrics, hit));
-            }
-            if self.global_settings_open
-                && let Some(hit) =
-                    intersect_ray_quad(ray, self.global_settings_pose, gs_size)
-            {
-                consider(&mut best, RayTarget::Ui(UiSurfaceKind::GlobalSettings, hit));
+            // Interactive UI surfaces come from the shared resolved surface table, in the same
+            // priority order as before (wrist surfaces, panel-attached popovers, keys, panels).
+            for placement in placements.iter().filter(|p| p.hit_test) {
+                let Some(pose) = placement.pose else {
+                    continue;
+                };
+                if let Some(hit) = intersect_ray_quad(ray, pose, placement.size_meters) {
+                    consider(&mut best, RayTarget::Ui(placement.kind, hit));
+                }
             }
 
             let best_attached_ui_owner = match best {
-                Some(RayTarget::Ui(UiSurfaceKind::Toolbar, _)) => toolbar_info.map(|tb| tb.panel_id),
-                Some(RayTarget::Ui(UiSurfaceKind::PanelSettings, _)) => {
-                    settings_info.map(|(id, _, _)| id)
-                }
-                Some(RayTarget::Ui(UiSurfaceKind::SourcePicker, _)) => {
-                    picker_info.map(|(id, _, _)| id)
-                }
+                Some(RayTarget::Ui(kind, _)) => placements
+                    .iter()
+                    .find(|p| p.kind == kind)
+                    .and_then(|p| p.owner),
                 _ => None,
             };
 
@@ -1895,26 +2401,37 @@ impl OverlayManager {
 
                     // Grabbable floating UI panels
                     if hand.grab_held && self.grab.is_none() {
-                        let new_grab = match kind {
-                            UiSurfaceKind::WristWatch if !self.prefs.wrist_pos_locked => {
-                                wrist_pose.map(|wp| (GrabTarget::WristWatch, wp, watch_size.x))
-                            }
-                            UiSurfaceKind::Keyboard if !self.keyboard_move_locked => {
-                                Some((GrabTarget::Keyboard, self.keyboard_pose, kb_size.x))
-                            }
-                            UiSurfaceKind::Numpad if !self.numpad_move_locked => {
-                                Some((GrabTarget::Numpad, self.numpad_pose, np_size.x))
-                            }
-                            UiSurfaceKind::Metrics => {
-                                Some((GrabTarget::Metrics, self.metrics_pose, metrics_size.x))
-                            }
-                            UiSurfaceKind::GlobalSettings => Some((
-                                GrabTarget::GlobalSettings,
-                                self.global_settings_pose,
-                                gs_size.x,
-                            )),
-                            _ => None,
-                        };
+                        let new_grab = placements
+                            .iter()
+                            .find(|p| p.kind == kind)
+                            .and_then(|p| {
+                                let pose = p.pose?;
+                                let base_w = p.size_meters.x;
+                                match kind {
+                                    UiSurfaceKind::WristWatch if !self.prefs.wrist_pos_locked => {
+                                        Some((GrabTarget::WristWatch, pose, base_w))
+                                    }
+                                    UiSurfaceKind::Keyboard
+                                        if !self
+                                            .key_surface(KeySurface::Keyboard)
+                                            .move_locked =>
+                                    {
+                                        Some((GrabTarget::Keyboard, pose, base_w))
+                                    }
+                                    UiSurfaceKind::Numpad
+                                        if !self.key_surface(KeySurface::Numpad).move_locked =>
+                                    {
+                                        Some((GrabTarget::Numpad, pose, base_w))
+                                    }
+                                    UiSurfaceKind::Metrics => {
+                                        Some((GrabTarget::Metrics, pose, base_w))
+                                    }
+                                    UiSurfaceKind::GlobalSettings => {
+                                        Some((GrabTarget::GlobalSettings, pose, base_w))
+                                    }
+                                    _ => None,
+                                }
+                            });
                         if let Some((target, pose, base_w)) = new_grab {
                             self.grab = Some(GrabState {
                                 target,
@@ -2294,6 +2811,37 @@ impl OverlayManager {
         }
     }
 
+    /// Shared slider press/drag handling: starts capture on the click frame and applies the new
+    /// fraction while the trigger is held. Used by the inspector, wrist quick menu and global
+    /// settings sliders.
+    #[allow(clippy::too_many_arguments)]
+    fn begin_slider_drag(
+        &mut self,
+        hand_idx: usize,
+        side: HandSide,
+        surface: UiSurfaceKind,
+        button_idx: usize,
+        rect_uv: [f32; 4],
+        target: ActiveSliderTarget,
+        uv: Vec2,
+        clicked: bool,
+        held: bool,
+    ) {
+        if !held {
+            return;
+        }
+        if clicked {
+            self.active_ui_slider[hand_idx] = Some(ActiveUiSlider {
+                surface,
+                button_idx,
+                rect_uv,
+                target,
+            });
+        }
+        let frac = slider_fraction_from_rect(rect_uv, uv);
+        self.apply_active_slider(hand_idx, side, target, frac, clicked);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn handle_ui_interaction(
         &mut self,
@@ -2308,19 +2856,9 @@ impl OverlayManager {
     ) -> Option<usize> {
         match kind {
             UiSurfaceKind::Toolbar => {
-                let panel_id = self
-                    .focused_panel
-                    .or_else(|| self.panels.first().map(|p| p.id))?;
-                let panel = self.panels.iter().find(|p| p.id == panel_id)?.clone();
-                let (title, tag) = self.source_labels_for(&panel.source_id);
-                let extras = self.extras_for(panel_id);
-                let buttons = build_toolbar_buttons(
-                    &panel,
-                    &title,
-                    &tag,
-                    extras.pinned,
-                    self.settings_panel == Some(panel_id),
-                );
+                let SurfaceButtons::Toolbar(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     let cue = self.execute_toolbar_action(action, head_pose);
@@ -2329,27 +2867,23 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::PanelSettings => {
-                let panel_id = self.settings_panel?;
-                let panel = self.panels.iter().find(|p| p.id == panel_id)?.clone();
-                let extras = self.extras_for(panel_id);
-                let scale_state = self.scale_state_for(&panel);
-                let buttons = build_settings_buttons(&panel, extras, scale_state);
+                let SurfaceButtons::PanelSettings(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 match action {
                     SettingsAction::DragSlider(id, slider_kind) => {
-                        if held {
-                            let target = ActiveSliderTarget::Panel(id, slider_kind);
-                            if clicked {
-                                self.active_ui_slider[hand_idx] = Some(ActiveUiSlider {
-                                    surface: UiSurfaceKind::PanelSettings,
-                                    button_idx: idx,
-                                    rect_uv: buttons[idx].rect_uv,
-                                    target,
-                                });
-                            }
-                            let frac = buttons[idx].slider_fraction_from_uv(uv);
-                            self.apply_active_slider(hand_idx, side, target, frac, clicked);
-                        }
+                        self.begin_slider_drag(
+                            hand_idx,
+                            side,
+                            UiSurfaceKind::PanelSettings,
+                            idx,
+                            buttons[idx].rect_uv,
+                            ActiveSliderTarget::Panel(id, slider_kind),
+                            uv,
+                            clicked,
+                            held,
+                        );
                     }
                     other => {
                         if clicked {
@@ -2361,12 +2895,9 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::WristWatch => {
-                let buttons = build_wrist_watch_buttons(
-                    self.visible,
-                    self.panels.len() < MAX_PANELS,
-                    self.keyboard_open,
-                    self.wrist_menu_open,
-                );
+                let SurfaceButtons::WristWatch(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     let cue = match action {
@@ -2383,7 +2914,7 @@ impl OverlayManager {
                         }
                         WristWatchAction::ToggleKeyboard => {
                             self.toggle_keyboard(head_pose);
-                            Some(if self.keyboard_open {
+                            Some(if self.key_surface(KeySurface::Keyboard).open {
                                 UiFeedbackCue::ToggleOn
                             } else {
                                 UiFeedbackCue::ToggleOff
@@ -2405,38 +2936,23 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::WristMenu => {
-                let prefs_active =
-                    self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts;
-                let layouts_active =
-                    self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts;
-                let buttons = build_wrist_menu_buttons(
-                    self.system_status.audio.muted,
-                    self.system_status.audio.master_volume,
-                    self.metrics_open,
-                    prefs_active,
-                    layouts_active,
-                );
+                let SurfaceButtons::WristMenu(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 match action {
                     WristMenuAction::DragVolume => {
-                        if held {
-                            if clicked {
-                                self.active_ui_slider[hand_idx] = Some(ActiveUiSlider {
-                                    surface: UiSurfaceKind::WristMenu,
-                                    button_idx: idx,
-                                    rect_uv: buttons[idx].rect_uv,
-                                    target: ActiveSliderTarget::WristVolume,
-                                });
-                            }
-                            let frac = buttons[idx].slider_fraction_from_uv(uv);
-                            self.apply_active_slider(
-                                hand_idx,
-                                side,
-                                ActiveSliderTarget::WristVolume,
-                                frac,
-                                clicked,
-                            );
-                        }
+                        self.begin_slider_drag(
+                            hand_idx,
+                            side,
+                            UiSurfaceKind::WristMenu,
+                            idx,
+                            buttons[idx].rect_uv,
+                            ActiveSliderTarget::WristVolume,
+                            uv,
+                            clicked,
+                            held,
+                        );
                     }
                     other => {
                         if clicked {
@@ -2448,7 +2964,9 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::SourcePicker => {
-                let buttons = build_picker_buttons(&self.available_sources, self.picker_page);
+                let SurfaceButtons::SourcePicker(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     let cue = self.execute_picker_action(action, head_pose);
@@ -2456,69 +2974,30 @@ impl OverlayManager {
                 }
                 Some(idx)
             }
-            UiSurfaceKind::Keyboard => {
-                self.ensure_keyboard_buttons();
-                let (idx, action) = hit_test_buttons(&self.cached_kb_buttons, uv)?;
-                let slot = KeySlot {
-                    surface: KEY_SURFACE_KEYBOARD,
-                    button: idx,
-                };
-                if clicked {
-                    let cue = match action {
-                        // Physical-like: down now, up when the trigger is released / ray leaves.
-                        KeyboardAction::VirtualKey(vk) => {
-                            self.vkeys
-                                .press_key(&mut self.pending_packets, now, hand_idx, slot, vk);
-                            UiFeedbackCue::KeyPress
-                        }
-                        other => match keyboard_modifier(&other) {
-                            Some(m) => {
-                                let was_down = self.vkeys.is_down(m);
-                                self.vkeys
-                                    .press_modifier(&mut self.pending_packets, now, hand_idx, m);
-                                // Lock / cancel is decided on release; down-press feels like a key.
-                                if was_down {
-                                    UiFeedbackCue::Click
-                                } else {
-                                    UiFeedbackCue::ToggleOn
-                                }
-                            }
-                            None => self.execute_keyboard_action(other, head_pose),
-                        },
-                    };
-                    self.emit_feedback(cue, Some(side));
-                } else if held {
-                    self.vkeys
-                        .continue_key(&mut self.pending_packets, now, hand_idx, slot);
-                }
-                Some(idx)
-            }
-            UiSurfaceKind::Numpad => {
-                self.ensure_numpad_buttons();
-                let (idx, action) = hit_test_buttons(&self.cached_np_buttons, uv)?;
-                let slot = KeySlot {
-                    surface: KEY_SURFACE_NUMPAD,
-                    button: idx,
-                };
-                if clicked {
-                    let cue = match action {
-                        NumpadAction::VirtualKey(vk) => {
-                            self.vkeys
-                                .press_key(&mut self.pending_packets, now, hand_idx, slot, vk);
-                            UiFeedbackCue::KeyPress
-                        }
-                        other => self.execute_numpad_action(other),
-                    };
-                    self.emit_feedback(cue, Some(side));
-                } else if held {
-                    self.vkeys
-                        .continue_key(&mut self.pending_packets, now, hand_idx, slot);
-                }
-                Some(idx)
-            }
+            UiSurfaceKind::Keyboard => self.handle_key_surface_interaction(
+                KeySurface::Keyboard,
+                now,
+                hand_idx,
+                side,
+                uv,
+                clicked,
+                held,
+                head_pose,
+            ),
+            UiSurfaceKind::Numpad => self.handle_key_surface_interaction(
+                KeySurface::Numpad,
+                now,
+                hand_idx,
+                side,
+                uv,
+                clicked,
+                held,
+                head_pose,
+            ),
             UiSurfaceKind::Metrics => {
-                let buttons =
-                    build_metrics_buttons(self.metrics_pinned, self.prefs.telemetry_refresh_rate);
+                let SurfaceButtons::Metrics(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 if clicked {
                     let cue = match action {
@@ -2526,10 +3005,9 @@ impl OverlayManager {
                             self.prefs.telemetry_refresh_rate =
                                 self.prefs.telemetry_refresh_rate.next();
                             self.persist_prefs();
-                            self.pending_packets
-                                .push(OverlayClientPacket::SetMetricsIntervalMs(
-                                    self.prefs.telemetry_refresh_rate.interval_ms(),
-                                ));
+                            self.pending_metrics_interval_ms = Some(
+                                self.prefs.telemetry_refresh_rate.interval_ms(),
+                            );
                             UiFeedbackCue::Click
                         }
                         MetricsAction::TogglePin => {
@@ -2550,29 +3028,23 @@ impl OverlayManager {
                 Some(idx)
             }
             UiSurfaceKind::GlobalSettings => {
-                let slot_counts = self.layout_store.slot_panel_counts();
-                let buttons = build_global_settings_buttons(
-                    self.global_settings_tab,
-                    &self.prefs,
-                    &slot_counts,
-                    self.layout_feedback_state(now),
-                );
+                let SurfaceButtons::GlobalSettings(buttons) = self.surface_buttons(kind, now) else {
+                    return None;
+                };
                 let (idx, action) = hit_test_buttons(&buttons, uv)?;
                 match action {
                     GlobalSettingsAction::DragSlider(kind) => {
-                        if held {
-                            let target = ActiveSliderTarget::Global(kind);
-                            if clicked {
-                                self.active_ui_slider[hand_idx] = Some(ActiveUiSlider {
-                                    surface: UiSurfaceKind::GlobalSettings,
-                                    button_idx: idx,
-                                    rect_uv: buttons[idx].rect_uv,
-                                    target,
-                                });
-                            }
-                            let frac = buttons[idx].slider_fraction_from_uv(uv);
-                            self.apply_active_slider(hand_idx, side, target, frac, clicked);
-                        }
+                        self.begin_slider_drag(
+                            hand_idx,
+                            side,
+                            UiSurfaceKind::GlobalSettings,
+                            idx,
+                            buttons[idx].rect_uv,
+                            ActiveSliderTarget::Global(kind),
+                            uv,
+                            clicked,
+                            held,
+                        );
                     }
                     other => {
                         if clicked {
@@ -2585,6 +3057,141 @@ impl OverlayManager {
             }
             UiSurfaceKind::Notification => None,
         }
+    }
+
+    /// Single button-generation path for every UI surface. Interaction, rendering and the
+    /// test/harness `ui_buttons` API all go through this method.
+    fn surface_buttons(&self, kind: UiSurfaceKind, now: Instant) -> SurfaceButtons {
+        match kind {
+            UiSurfaceKind::Toolbar => {
+                let Some(panel) = self
+                    .focused_panel
+                    .or_else(|| self.panels.first().map(|p| p.id))
+                    .and_then(|id| self.panels.iter().find(|p| p.id == id))
+                else {
+                    return SurfaceButtons::Toolbar(Vec::new());
+                };
+                let (title, tag) = self.source_labels_for(panel);
+                let extras = self.extras_for(panel.id);
+                SurfaceButtons::Toolbar(build_toolbar_buttons(
+                    panel,
+                    &title,
+                    &tag,
+                    extras.pinned,
+                    self.settings_panel == Some(panel.id),
+                ))
+            }
+            UiSurfaceKind::PanelSettings => {
+                let buttons = self
+                    .settings_panel
+                    .and_then(|id| self.panels.iter().find(|p| p.id == id))
+                    .map(|panel| {
+                        let scale_state = self.scale_state_for(panel);
+                        build_settings_buttons(panel, self.extras_for(panel.id), scale_state)
+                    })
+                    .unwrap_or_default();
+                SurfaceButtons::PanelSettings(buttons)
+            }
+            UiSurfaceKind::WristWatch => {
+                SurfaceButtons::WristWatch(build_wrist_watch_buttons(
+                    self.visible,
+                    self.panels.len() < MAX_PANELS,
+                    self.key_surface(KeySurface::Keyboard).open,
+                    self.wrist_menu_open,
+                ))
+            }
+            UiSurfaceKind::WristMenu => {
+                let prefs_active =
+                    self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts;
+                let layouts_active =
+                    self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts;
+                SurfaceButtons::WristMenu(build_wrist_menu_buttons(
+                    self.system_status.audio.muted,
+                    self.system_status.audio.master_volume,
+                    self.metrics_open,
+                    prefs_active,
+                    layouts_active,
+                ))
+            }
+            UiSurfaceKind::SourcePicker => SurfaceButtons::SourcePicker(build_picker_buttons(
+                &self.available_sources,
+                self.picker_page,
+            )),
+            UiSurfaceKind::Keyboard => {
+                SurfaceButtons::Key(self.key_surface_buttons_snapshot(KeySurface::Keyboard))
+            }
+            UiSurfaceKind::Numpad => {
+                SurfaceButtons::Key(self.key_surface_buttons_snapshot(KeySurface::Numpad))
+            }
+            UiSurfaceKind::Metrics => SurfaceButtons::Metrics(build_metrics_buttons(
+                self.metrics_pinned,
+                self.prefs.telemetry_refresh_rate,
+            )),
+            UiSurfaceKind::GlobalSettings => {
+                let slot_counts = self.layout_store.slot_panel_counts();
+                SurfaceButtons::GlobalSettings(build_global_settings_buttons(
+                    self.global_settings_tab,
+                    &self.prefs,
+                    &slot_counts,
+                    self.layout_feedback_state(now),
+                ))
+            }
+            UiSurfaceKind::Notification => SurfaceButtons::Notification,
+        }
+    }
+
+    /// Shared pointer interaction for both key surfaces: hit-test the cached buttons, mirror the
+    /// key press/release to the host, and dispatch surface actions.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_key_surface_interaction(
+        &mut self,
+        surface: KeySurface,
+        now: Instant,
+        hand_idx: usize,
+        side: HandSide,
+        uv: Vec2,
+        clicked: bool,
+        held: bool,
+        head_pose: Pose,
+    ) -> Option<usize> {
+        self.ensure_key_surface_buttons(surface);
+        let (idx, action) = {
+            let buttons = &self.key_surface(surface).buttons;
+            hit_test_buttons(buttons, uv)?
+        };
+        let slot = KeySlot {
+            surface,
+            button: idx,
+        };
+        if clicked {
+            let cue = match action {
+                // Physical-like: down now, up when the trigger is released / ray leaves.
+                KeyAction::VirtualKey(vk) => {
+                    self.vkeys
+                        .press_key(&mut self.pending_packets, now, hand_idx, slot, vk);
+                    UiFeedbackCue::KeyPress
+                }
+                other => match keyboard_modifier(&other) {
+                    Some(m) => {
+                        let was_down = self.vkeys.is_down(m);
+                        self.vkeys
+                            .press_modifier(&mut self.pending_packets, now, hand_idx, m);
+                        // Lock / cancel is decided on release; down-press feels like a key.
+                        if was_down {
+                            UiFeedbackCue::Click
+                        } else {
+                            UiFeedbackCue::ToggleOn
+                        }
+                    }
+                    None => self.execute_key_action(surface, other, head_pose),
+                },
+            };
+            self.emit_feedback(cue, Some(side));
+        } else if held {
+            self.vkeys
+                .continue_key(&mut self.pending_packets, now, hand_idx, slot);
+        }
+        Some(idx)
     }
 
     /// Labels and normalized rects of the buttons currently shown on a UI surface, for automated
@@ -2602,75 +3209,16 @@ impl OverlayManager {
                 .collect()
         }
 
-        match kind {
-            UiSurfaceKind::Toolbar => {
-                let Some(panel) = self
-                    .focused_panel
-                    .or_else(|| self.panels.first().map(|p| p.id))
-                    .and_then(|id| self.panels.iter().find(|p| p.id == id))
-                else {
-                    return vec![];
-                };
-                let (title, tag) = self.source_labels_for(&panel.source_id);
-                collect(&build_toolbar_buttons(
-                    panel,
-                    &title,
-                    &tag,
-                    self.extras_for(panel.id).pinned,
-                    self.settings_panel == Some(panel.id),
-                ))
-            }
-            UiSurfaceKind::PanelSettings => self
-                .settings_panel
-                .and_then(|id| self.panels.iter().find(|p| p.id == id))
-                .map(|panel| {
-                    let scale_state = self.scale_state_for(panel);
-                    collect(&build_settings_buttons(
-                        panel,
-                        self.extras_for(panel.id),
-                        scale_state,
-                    ))
-                })
-                .unwrap_or_default(),
-            UiSurfaceKind::WristWatch => collect(&build_wrist_watch_buttons(
-                self.visible,
-                self.panels.len() < MAX_PANELS,
-                self.keyboard_open,
-                self.wrist_menu_open,
-            )),
-            UiSurfaceKind::WristMenu => collect(&build_wrist_menu_buttons(
-                self.system_status.audio.muted,
-                self.system_status.audio.master_volume,
-                self.metrics_open,
-                self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts,
-                self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts,
-            )),
-            UiSurfaceKind::SourcePicker => {
-                collect(&build_picker_buttons(&self.available_sources, self.picker_page))
-            }
-            UiSurfaceKind::Keyboard => collect(&build_keyboard_buttons(
-                self.prefs.keyboard_mode,
-                self.prefs.keyboard_layout,
-                self.modifier_indicators(),
-                self.keyboard_move_locked,
-                self.numpad_open,
-                &self.voice_status,
-            )),
-            UiSurfaceKind::Numpad => collect(&build_numpad_buttons(self.numpad_move_locked)),
-            UiSurfaceKind::Metrics => collect(&build_metrics_buttons(
-                self.metrics_pinned,
-                self.prefs.telemetry_refresh_rate,
-            )),
-            UiSurfaceKind::GlobalSettings => {
-                let slot_counts = self.layout_store.slot_panel_counts();
-                collect(&build_global_settings_buttons(
-                    self.global_settings_tab,
-                    &self.prefs,
-                    &slot_counts,
-                    self.layout_feedback_state(Instant::now()),
-                ))
-            }
-            UiSurfaceKind::Notification => vec![],
+        match self.surface_buttons(kind, Instant::now()) {
+            SurfaceButtons::Toolbar(buttons) => collect(&buttons),
+            SurfaceButtons::PanelSettings(buttons) => collect(&buttons),
+            SurfaceButtons::WristWatch(buttons) => collect(&buttons),
+            SurfaceButtons::WristMenu(buttons) => collect(&buttons),
+            SurfaceButtons::SourcePicker(buttons) => collect(&buttons),
+            SurfaceButtons::Key(buttons) => collect(&buttons),
+            SurfaceButtons::Metrics(buttons) => collect(&buttons),
+            SurfaceButtons::GlobalSettings(buttons) => collect(&buttons),
+            SurfaceButtons::Notification => vec![],
         }
     }
 
@@ -3093,7 +3641,7 @@ impl OverlayManager {
             GlobalSettingsAction::SetKeyboardMode(mode) => {
                 self.prefs.keyboard_mode = mode;
                 if mode == KeyboardMode::FullSize {
-                    self.numpad_open = false;
+                    self.close_key_surface(KeySurface::Numpad);
                 }
                 prefs_changed = true;
             }
@@ -3116,7 +3664,7 @@ impl OverlayManager {
             }
             GlobalSettingsAction::ToggleKeyboardNow => {
                 self.toggle_keyboard(head_pose);
-                cue = if self.keyboard_open {
+                cue = if self.key_surface(KeySurface::Keyboard).open {
                     UiFeedbackCue::ToggleOn
                 } else {
                     UiFeedbackCue::ToggleOff
@@ -3124,7 +3672,7 @@ impl OverlayManager {
             }
             GlobalSettingsAction::ToggleNumpadNow => {
                 self.toggle_numpad(head_pose);
-                cue = if self.numpad_open {
+                cue = if self.key_surface(KeySurface::Numpad).open {
                     UiFeedbackCue::ToggleOn
                 } else {
                     UiFeedbackCue::ToggleOff
@@ -3199,10 +3747,17 @@ impl OverlayManager {
                 UiFeedbackCue::Close
             }
             PickerAction::SelectSource(source_id) => {
+                let source_title = self
+                    .available_sources
+                    .iter()
+                    .find(|s| s.id == source_id)
+                    .map(|s| s.title.clone())
+                    .unwrap_or_default();
                 if let Some(panel_id) = self.picker_panel.take()
                     && let Some(p) = self.panels.iter_mut().find(|p| p.id == panel_id)
                 {
                     p.source_id = source_id;
+                    p.source_title = source_title;
                     self.sync_active_tiles();
                 }
                 UiFeedbackCue::Confirm
@@ -3229,6 +3784,20 @@ impl OverlayManager {
         self.vkeys.release_all(&mut self.pending_packets);
     }
 
+    /// Closes one key surface and releases the keys that were held on it. Modifiers are released
+    /// only once no key surface remains open.
+    fn close_key_surface(&mut self, surface: KeySurface) {
+        self.key_surface_mut(surface).open = false;
+        self.vkeys
+            .release_surface(&mut self.pending_packets, surface);
+        if !KeySurface::ALL
+            .iter()
+            .any(|&s| self.key_surface(s).open)
+        {
+            self.release_held_keys();
+        }
+    }
+
     /// Fixed shortcut chord. Keys the user already holds stay down (like pressing a physical
     /// shortcut while a modifier is held); one-shot modifiers are not consumed.
     fn send_shortcut(&mut self, chord: &[u16]) {
@@ -3249,9 +3818,14 @@ impl OverlayManager {
         }
     }
 
-    /// Non-pointer keyboard action (tests, harness). Keys are instant press+release; modifiers
+    /// Non-pointer surface action (tests, harness). Keys are instant press+release; modifiers
     /// toggle their latch. Pointer interaction goes through `handle_ui_interaction` instead.
-    fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) -> UiFeedbackCue {
+    fn execute_key_action(
+        &mut self,
+        surface: KeySurface,
+        action: KeyAction,
+        head_pose: Pose,
+    ) -> UiFeedbackCue {
         if let Some(m) = keyboard_modifier(&action) {
             self.vkeys
                 .tap_modifier(&mut self.pending_packets, Instant::now(), m);
@@ -3262,121 +3836,114 @@ impl OverlayManager {
             };
         }
         match action {
-            KeyboardAction::VirtualKey(vk) => {
+            KeyAction::VirtualKey(vk) => {
                 self.vkeys.tap_key(&mut self.pending_packets, vk);
                 UiFeedbackCue::KeyPress
             }
-            KeyboardAction::ShortcutScreenshot => {
+            KeyAction::ShortcutScreenshot => {
                 self.send_shortcut(&[VK_LWIN, 0x10, b'S' as u16]);
                 UiFeedbackCue::KeyPress
             }
-            KeyboardAction::ShortcutCopy => {
+            KeyAction::ShortcutCopy => {
                 self.send_shortcut(&[0x11, b'C' as u16]);
                 UiFeedbackCue::KeyPress
             }
-            KeyboardAction::ShortcutPaste => {
+            KeyAction::ShortcutPaste => {
                 self.send_shortcut(&[0x11, b'V' as u16]);
                 UiFeedbackCue::KeyPress
             }
-            KeyboardAction::ToggleNumpad => {
-                self.toggle_numpad(head_pose);
-                if self.numpad_open {
+            KeyAction::ToggleNumpad => {
+                self.toggle_key_surface(KeySurface::Numpad, head_pose);
+                if self.key_surface(KeySurface::Numpad).open {
                     UiFeedbackCue::ToggleOn
                 } else {
                     UiFeedbackCue::ToggleOff
                 }
             }
-            KeyboardAction::ToggleVoice => {
+            KeyAction::ToggleVoice => {
                 self.pending_packets.push(OverlayClientPacket::VoiceToggle);
                 UiFeedbackCue::Click
             }
-            KeyboardAction::ToggleMoveLock => {
-                self.keyboard_move_locked = !self.keyboard_move_locked;
-                if self.keyboard_move_locked {
+            KeyAction::ToggleMoveLock => {
+                let rt = &mut self.key_surfaces[surface.index()];
+                rt.move_locked = !rt.move_locked;
+                if rt.move_locked {
                     UiFeedbackCue::ToggleOn
                 } else {
                     UiFeedbackCue::ToggleOff
                 }
             }
-            KeyboardAction::Close => {
-                self.release_held_keys();
-                self.keyboard_open = false;
+            KeyAction::Close => {
+                self.close_key_surface(surface);
                 UiFeedbackCue::Close
             }
-            KeyboardAction::ToggleShift
-            | KeyboardAction::ToggleCtrl
-            | KeyboardAction::ToggleAlt
-            | KeyboardAction::ToggleWin => unreachable!("handled as modifiers above"),
+            KeyAction::ToggleShift
+            | KeyAction::ToggleCtrl
+            | KeyAction::ToggleAlt
+            | KeyAction::ToggleWin => unreachable!("handled as modifiers above"),
         }
     }
-    fn execute_numpad_action(&mut self, action: NumpadAction) -> UiFeedbackCue {
-        match action {
-            NumpadAction::VirtualKey(vk) => {
-                self.vkeys.tap_key(&mut self.pending_packets, vk);
-                UiFeedbackCue::KeyPress
-            }
-            NumpadAction::ToggleMoveLock => {
-                self.numpad_move_locked = !self.numpad_move_locked;
-                if self.numpad_move_locked {
-                    UiFeedbackCue::ToggleOn
-                } else {
-                    UiFeedbackCue::ToggleOff
-                }
-            }
-            NumpadAction::Close => {
-                if !self.keyboard_open {
-                    self.release_held_keys();
-                }
-                self.numpad_open = false;
-                UiFeedbackCue::Close
-            }
+
+    #[cfg(test)]
+    fn execute_keyboard_action(&mut self, action: KeyboardAction, head_pose: Pose) -> UiFeedbackCue {
+        self.execute_key_action(KeySurface::Keyboard, action, head_pose)
+    }
+
+    fn toggle_key_surface(&mut self, surface: KeySurface, head_pose: Pose) {
+        if self.key_surface(surface).open {
+            self.close_key_surface(surface);
+            return;
         }
+        let pose = match surface {
+            KeySurface::Keyboard => {
+                let mut base =
+                    spawn_pose_in_front_of_head(head_pose, 0.80, self.prefs.orientation_mode);
+                base.position += base.orientation * Vec3::new(0.0, -0.22, 0.0);
+                base.orientation =
+                    (face_viewer(base.position, head_pose, self.prefs.orientation_mode)
+                        * Quat::from_rotation_x(self.keyboard_tilt_rad))
+                    .normalize();
+                base
+            }
+            KeySurface::Numpad => {
+                let keyboard = self.key_surface(KeySurface::Keyboard);
+                let kb_open = keyboard.open;
+                let kb_pose = keyboard.pose;
+                if kb_open {
+                    let kb_sz = self.key_surface_size_m(KeySurface::Keyboard);
+                    let np_sz = self.key_surface_size_m(KeySurface::Numpad);
+                    let right_offset = kb_pose.orientation
+                        * Vec3::new(kb_sz.x * 0.5 + np_sz.x * 0.5 + 0.022, 0.0, 0.0);
+                    Pose {
+                        orientation: kb_pose.orientation,
+                        position: kb_pose.position + right_offset,
+                    }
+                } else {
+                    let mut base =
+                        spawn_pose_in_front_of_head(head_pose, 0.78, self.prefs.orientation_mode);
+                    base.position += base.orientation * Vec3::new(0.28, -0.22, 0.0);
+                    base.orientation = (face_viewer(
+                        base.position,
+                        head_pose,
+                        self.prefs.orientation_mode,
+                    ) * Quat::from_rotation_x(self.keyboard_tilt_rad))
+                    .normalize();
+                    base
+                }
+            }
+        };
+        let rt = self.key_surface_mut(surface);
+        rt.pose = pose;
+        rt.open = true;
+        rt.hidden_by_toggle = false;
     }
 
     fn toggle_numpad(&mut self, head_pose: Pose) {
-        self.numpad_open = !self.numpad_open;
-        self.numpad_hidden_by_toggle = false;
-        if self.numpad_open {
-            if self.keyboard_open {
-                let kb_sz = self.keyboard_size_m();
-                let np_sz = self.numpad_size_m();
-                let right_offset = self.keyboard_pose.orientation
-                    * Vec3::new(kb_sz.x * 0.5 + np_sz.x * 0.5 + 0.022, 0.0, 0.0);
-                self.numpad_pose = Pose {
-                    orientation: self.keyboard_pose.orientation,
-                    position: self.keyboard_pose.position + right_offset,
-                };
-            } else {
-                let mut base =
-                    spawn_pose_in_front_of_head(head_pose, 0.78, self.prefs.orientation_mode);
-                base.position += base.orientation * Vec3::new(0.28, -0.22, 0.0);
-                base.orientation = (face_viewer(
-                    base.position,
-                    head_pose,
-                    self.prefs.orientation_mode,
-                ) * Quat::from_rotation_x(self.keyboard_tilt_rad))
-                .normalize();
-                self.numpad_pose = base;
-            }
-        }
+        self.toggle_key_surface(KeySurface::Numpad, head_pose);
     }
 
     fn toggle_keyboard(&mut self, head_pose: Pose) {
-        self.keyboard_open = !self.keyboard_open;
-        self.keyboard_hidden_by_toggle = false;
-        if !self.keyboard_open && !self.numpad_open {
-            self.release_held_keys();
-        }
-        if self.keyboard_open {
-            let mut base =
-                spawn_pose_in_front_of_head(head_pose, 0.80, self.prefs.orientation_mode);
-            base.position += base.orientation * Vec3::new(0.0, -0.22, 0.0);
-            base.orientation =
-                (face_viewer(base.position, head_pose, self.prefs.orientation_mode)
-                    * Quat::from_rotation_x(self.keyboard_tilt_rad))
-                .normalize();
-            self.keyboard_pose = base;
-        }
+        self.toggle_key_surface(KeySurface::Keyboard, head_pose);
     }
 
     pub fn render_panels(
@@ -3436,22 +4003,392 @@ impl OverlayManager {
                 .any(|h| h.is_some_and(|(id, _)| id == panel.id));
             let extras = self.extras_for(panel.id);
 
-            out.push(RenderOverlayPanel {
-                id: panel.id,
-                screen_center_pose: pose,
+            let layer = RenderLayer {
+                pose,
                 size_meters: size,
-                shape: panel.shape,
                 opacity,
-                brightness: extras.brightness.clamp(0.4, 1.0),
-                atlas_rect: tile.atlas_rect,
-                hovered,
-                sort_depth: pose.position.distance(head_pose.position),
-            });
+                sort_key: LayerSortKey::panel(
+                    pose.position.distance(head_pose.position),
+                    out.len(),
+                ),
+                content: LayerContent::Panel(PanelLayerContent {
+                    id: panel.id,
+                    shape: panel.shape,
+                    brightness: extras.brightness.clamp(0.4, 1.0),
+                    atlas_rect: tile.atlas_rect,
+                    hovered,
+                }),
+            };
+            out.push(RenderOverlayPanel::from(layer));
         }
         out
     }
 
-    /// Produces active + exiting animated overlay UI Quad surfaces, rasterizing RGBA ONLY when dirty.
+    /// Generates the texture upload (if the surface's visual signature changed) for one resolved
+    /// surface. Pose/size/opacity/sort-depth/motion are handled by `render_ui_surfaces`; this
+    /// method only owns each surface's payload-specific rasterization and dirty signature.
+    #[allow(clippy::too_many_arguments)]
+    fn render_surface_upload(
+        &mut self,
+        kind: UiSurfaceKind,
+        now: Instant,
+        hovered: [Option<usize>; 2],
+        placements: &[SurfacePlacement],
+        layout_feedback_sig: u64,
+    ) -> (UVec2, Option<SurfaceUpload>) {
+        let owner = placements
+            .iter()
+            .find(|p| p.kind == kind)
+            .and_then(|p| p.owner);
+        match kind {
+            UiSurfaceKind::Toolbar => {
+                let updated = if let Some(panel_id) = owner
+                    && let Some(panel) = self.panels.iter().find(|p| p.id == panel_id)
+                {
+                    let (title, tag) = self.source_labels_for(panel);
+                    let extras = self.extras_for(panel_id);
+                    let settings_open = self.settings_panel == Some(panel_id);
+                    let sig = hash_values(&[
+                        panel.id.0 as u64,
+                        hash_str(&title),
+                        hash_str(&tag),
+                        extras.pinned as u64,
+                        settings_open as u64,
+                        hovered_sig(hovered),
+                    ]);
+                    if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                        let buttons = match self.surface_buttons(kind, now) {
+                            SurfaceButtons::Toolbar(buttons) => buttons,
+                            _ => unreachable!("surface_buttons returned the wrong kind"),
+                        };
+                        self.surface_sigs.insert(kind, sig);
+                        Some(render_toolbar(&buttons, hovered))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(TOOLBAR_TEX_W, TOOLBAR_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::PanelSettings => {
+                let updated = if let Some(panel_id) = owner
+                    && let Some(panel) = self.panels.iter().find(|p| p.id == panel_id)
+                {
+                    let extras = self.extras_for(panel_id);
+                    let curve_bucket = match panel.shape {
+                        OverlayShape::Quad => 0u64,
+                        OverlayShape::Cylinder { central_angle } => {
+                            (central_angle * 100.0) as u64
+                        }
+                    };
+                    let scale_state = self.scale_state_for(panel);
+                    let scale_sig = scale_state.map_or(0u64, |s| {
+                        ((s.scale_percent as u64) << 4)
+                            | ((s.can_decrease as u64) << 2)
+                            | ((s.can_increase as u64) << 1)
+                            | (s.is_modified as u64)
+                    });
+                    let sig = hash_values(&[
+                        panel.id.0 as u64,
+                        extras.pinned as u64,
+                        extras.move_locked as u64,
+                        (extras.brightness * 100.0) as u64,
+                        panel.anchor as u64,
+                        panel.interactive as u64,
+                        (panel.width_meters * 100.0) as u64,
+                        (panel.opacity * 100.0) as u64,
+                        curve_bucket,
+                        scale_sig,
+                        hovered_sig(hovered),
+                    ]);
+                    if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                        let buttons = match self.surface_buttons(kind, now) {
+                            SurfaceButtons::PanelSettings(buttons) => buttons,
+                            _ => unreachable!("surface_buttons returned the wrong kind"),
+                        };
+                        self.surface_sigs.insert(kind, sig);
+                        Some(render_panel_settings(&buttons, hovered))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(SETTINGS_TEX_W, SETTINGS_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::WristWatch => {
+                let session_mins = now.saturating_duration_since(self.session_start).as_secs() / 60;
+                let can_add = self.panels.len() < MAX_PANELS;
+                let time_sig = if self.prefs.wrist_show_seconds {
+                    hash_str(&self.system_status.local_time_hhmmss)
+                } else {
+                    hash_str(&self.system_status.local_time_hhmm)
+                };
+                let date_sig = if self.prefs.wrist_show_date {
+                    hash_str(&self.system_status.local_date)
+                } else {
+                    0
+                };
+                let sig = hash_values(&[
+                    self.visible as u64,
+                    can_add as u64,
+                    self.key_surface(KeySurface::Keyboard).open as u64,
+                    self.wrist_menu_open as u64,
+                    self.hmd_battery_percent.unwrap_or(255) as u64,
+                    session_mins,
+                    self.prefs.wrist_show_date as u64,
+                    self.prefs.wrist_show_seconds as u64,
+                    time_sig,
+                    date_sig,
+                    hovered_sig(hovered),
+                ]);
+                let updated = if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                    let buttons = match self.surface_buttons(kind, now) {
+                        SurfaceButtons::WristWatch(buttons) => buttons,
+                        _ => unreachable!("surface_buttons returned the wrong kind"),
+                    };
+                    self.surface_sigs.insert(kind, sig);
+                    Some(render_wrist_watch(
+                        &self.system_status,
+                        self.hmd_battery_percent,
+                        session_mins * 60,
+                        self.prefs.wrist_show_date,
+                        self.prefs.wrist_show_seconds,
+                        &buttons,
+                        hovered,
+                    ))
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(WRIST_TEX_W, WRIST_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::WristMenu => {
+                let prefs_active =
+                    self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts;
+                let layouts_active =
+                    self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts;
+                let sig = hash_values(&[
+                    self.system_status.audio.muted as u64,
+                    (self.system_status.audio.master_volume * 100.0) as u64,
+                    self.metrics_open as u64,
+                    prefs_active as u64,
+                    layouts_active as u64,
+                    hovered_sig(hovered),
+                ]);
+                let updated = if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                    let buttons = match self.surface_buttons(kind, now) {
+                        SurfaceButtons::WristMenu(buttons) => buttons,
+                        _ => unreachable!("surface_buttons returned the wrong kind"),
+                    };
+                    self.surface_sigs.insert(kind, sig);
+                    Some(render_wrist_menu(&buttons, hovered))
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(WRIST_MENU_TEX_W, WRIST_MENU_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::SourcePicker => {
+                let updated = if placements
+                    .iter()
+                    .any(|p| p.kind == kind && p.want_open)
+                {
+                    let title = "Select Monitor / Window";
+                    let sig = hash_values(&[
+                        self.picker_page as u64,
+                        self.available_sources.len() as u64,
+                        hash_str(title),
+                        hovered_sig(hovered),
+                    ]);
+                    if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                        let buttons = match self.surface_buttons(kind, now) {
+                            SurfaceButtons::SourcePicker(buttons) => buttons,
+                            _ => unreachable!("surface_buttons returned the wrong kind"),
+                        };
+                        self.surface_sigs.insert(kind, sig);
+                        Some(render_source_picker(title, &buttons, hovered))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(PICKER_TEX_W, PICKER_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::Keyboard | UiSurfaceKind::Numpad => {
+                let surface = if kind == UiSurfaceKind::Keyboard {
+                    KeySurface::Keyboard
+                } else {
+                    KeySurface::Numpad
+                };
+                let mode = self.prefs.keyboard_mode;
+                let tex_size = key_surface_tex_size(surface, mode);
+                let base_sig = self.ensure_key_surface_buttons(surface);
+                let upload = {
+                    let rt = &mut self.key_surfaces[surface.index()];
+                    let buttons = &rt.buttons;
+                    let cache = &mut rt.pixel_cache;
+                    cache.update(
+                        tex_size,
+                        base_sig,
+                        hovered,
+                        buttons,
+                        || render_key_surface(surface, mode, buttons, [None; 2]),
+                        |canvas, btn, hovered| draw_key_button(canvas, surface, btn, hovered),
+                    )
+                };
+                (tex_size, upload)
+            }
+            UiSurfaceKind::Metrics => {
+                let atlas_res = self
+                    .atlas_layout
+                    .as_ref()
+                    .map_or(UVec2::ZERO, |l| l.atlas_resolution);
+                let sig = hash_values(&[
+                    self.metrics_pinned as u64,
+                    self.prefs.telemetry_refresh_rate as u64,
+                    (self.latest_metrics.total_latency_ms * 10.0) as u64,
+                    (self.latest_metrics.client_fps * 10.0) as u64,
+                    (self.latest_metrics.video_bitrate_mbps * 10.0) as u64,
+                    self.latest_metrics.video_packets_per_sec as u64,
+                    self.latency_history.len() as u64,
+                    self.hmd_battery_percent.unwrap_or(255) as u64,
+                    self.panels.len() as u64,
+                    hovered_sig(hovered),
+                ]);
+                let updated = if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                    let buttons = match self.surface_buttons(kind, now) {
+                        SurfaceButtons::Metrics(buttons) => buttons,
+                        _ => unreachable!("surface_buttons returned the wrong kind"),
+                    };
+                    let lat_vec: Vec<f32> = self.latency_history.iter().copied().collect();
+                    let fps_vec: Vec<f32> = self.fps_history.iter().copied().collect();
+                    self.surface_sigs.insert(kind, sig);
+                    Some(render_metrics_panel(
+                        &self.latest_metrics,
+                        &lat_vec,
+                        &fps_vec,
+                        self.hmd_battery_percent,
+                        self.system_status.pc_battery_percent,
+                        atlas_res,
+                        self.panels.len(),
+                        &buttons,
+                        hovered,
+                    ))
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(METRICS_TEX_W, METRICS_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::GlobalSettings => {
+                let slot_counts = self.layout_store.slot_panel_counts();
+                let sig = hash_values(&[
+                    self.global_settings_tab as u64,
+                    self.prefs.dominant_hand as u64,
+                    self.prefs.right_click_mode as u64,
+                    self.prefs.reduced_motion as u64,
+                    self.prefs.ui_haptics as u64,
+                    self.prefs.ui_sounds as u64,
+                    (self.prefs.pointer_smoothing * 100.0) as u64,
+                    (self.prefs.scroll_speed * 100.0) as u64,
+                    self.prefs.glance_sensitivity as u64,
+                    (self.prefs.wrist_scale * 100.0) as u64,
+                    self.prefs.wrist_pos_locked as u64,
+                    self.prefs.wrist_show_date as u64,
+                    self.prefs.wrist_show_seconds as u64,
+                    self.prefs.orientation_mode as u64,
+                    self.prefs.default_curved as u64,
+                    (self.prefs.default_width_m * 100.0) as u64,
+                    self.prefs.max_fps as u64,
+                    self.prefs.keyboard_mode as u64,
+                    self.prefs.keyboard_layout as u64,
+                    (self.prefs.keyboard_scale * 100.0) as u64,
+                    self.prefs.keyboard_auto_hide as u64,
+                    self.prefs.auto_recenter_on_show as u64,
+                    self.prefs.notifications_enabled as u64,
+                    (self.prefs.notification_scale * 100.0) as u64,
+                    self.prefs.notification_pos as u64,
+                    self.prefs.low_battery_warn_pct as u64,
+                    self.layout_store.active_slot as u64,
+                    slot_counts[0] as u64,
+                    slot_counts[1] as u64,
+                    slot_counts[2] as u64,
+                    slot_counts[3] as u64,
+                    layout_feedback_sig,
+                    hovered_sig(hovered),
+                ]);
+                let updated = if sig != self.surface_sigs.get(&kind).copied().unwrap_or(0) {
+                    let buttons = match self.surface_buttons(kind, now) {
+                        SurfaceButtons::GlobalSettings(buttons) => buttons,
+                        _ => unreachable!("surface_buttons returned the wrong kind"),
+                    };
+                    self.surface_sigs.insert(kind, sig);
+                    Some(render_global_settings(
+                        self.global_settings_tab,
+                        &slot_counts,
+                        self.layout_store.active_slot,
+                        &buttons,
+                        hovered,
+                    ))
+                } else {
+                    None
+                };
+                (
+                    UVec2::new(GLOBAL_SETTINGS_TEX_W, GLOBAL_SETTINGS_TEX_H),
+                    updated.map(SurfaceUpload::Full),
+                )
+            }
+            UiSurfaceKind::Notification => {
+                let active_notifications: Vec<HostNotification> = self
+                    .notifications
+                    .iter()
+                    .map(|(notif, _)| notif.clone())
+                    .collect();
+                let texture_size = UVec2::new(
+                    NOTIF_TEX_W,
+                    NOTIF_TEX_H * active_notifications.len() as u32,
+                );
+                let updated = if !active_notifications.is_empty() {
+                    let ids: Vec<u64> = active_notifications
+                        .iter()
+                        .map(|notif| notif.id)
+                        .collect();
+                    if self.last_notif_ids != ids {
+                        self.last_notif_ids = ids;
+                        Some(render_notifications(&active_notifications))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                let upload = updated.map(|(pixels, _)| SurfaceUpload::Full(pixels));
+                (texture_size, upload)
+            }
+        }
+    }
+
+    /// Produces active + exiting animated overlay UI Quad surfaces, rasterizing RGBA ONLY when
+    /// dirty. Visibility policies, placements, motion and sort depths come from the single
+    /// per-frame resolved surface table.
     pub fn render_ui_surfaces(
         &mut self,
         head_pose: Pose,
@@ -3459,15 +4396,26 @@ impl OverlayManager {
         right_wrist: Option<Pose>,
     ) -> Vec<RenderUiSurface> {
         let now = Instant::now();
-        let layout_feedback = self.layout_feedback_state(now);
-        let layout_feedback_sig: u64 = match layout_feedback {
+
+        // Expire toasts before resolving the surface table so the queue length used for the
+        // texture/stack size matches what is rendered this frame.
+        while let Some((_, ts)) = self.notifications.front() {
+            if now.saturating_duration_since(*ts) >= NOTIFICATION_LIFETIME {
+                self.notifications.pop_front();
+            } else {
+                break;
+            }
+        }
+
+        let layout_feedback_sig: u64 = match self.layout_feedback_state(now) {
             None => 0,
             Some(LayoutSlotFeedback::Saved(s)) => 10 + s as u64,
             Some(LayoutSlotFeedback::Loaded(s)) => 20 + s as u64,
             Some(LayoutSlotFeedback::Cleared(s)) => 30 + s as u64,
             Some(LayoutSlotFeedback::Error(s)) => 40 + s as u64,
         };
-        let mut surfaces = Vec::new();
+        let mut surfaces: Vec<RenderUiSurface> = Vec::new();
+        let mut rendered_depths: HashMap<UiSurfaceKind, f32> = HashMap::new();
 
         let panel_depth = |panels: &[OverlayPanelConfig], id: OverlayId| -> Option<f32> {
             let panel = panels.iter().find(|p| p.id == id)?;
@@ -3493,590 +4441,77 @@ impl OverlayManager {
             }
             canonical_hover_pair(out)
         };
-        let hover_sig = |h: [Option<usize>; 2]| -> u64 {
-            (h[0].map_or(999, |i| i as u64) << 16) | h[1].map_or(999, |i| i as u64)
-        };
 
-        // 1. Panel Control Rail
-        let rail_info = self.toolbar_pose_for_focused(head_pose, left_wrist, right_wrist);
-        if let Some(tb) = rail_info {
-            self.last_ui_poses.insert(UiSurfaceKind::Toolbar, tb.pose);
-            self.last_ui_sizes.insert(UiSurfaceKind::Toolbar, tb.size);
-        }
-        let (p_rail, vis_rail, spec_rail) =
-            self.tick_ui_motion(UiSurfaceKind::Toolbar, now, rail_info.is_some());
-        if vis_rail
-            && p_rail > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Toolbar)
-        {
-            let base_size = self
-                .last_ui_sizes
-                .get(&UiSurfaceKind::Toolbar)
-                .copied()
-                .unwrap_or(TOOLBAR_SIZE_M);
-            let updated_rgba = if let Some(tb) = rail_info
-                && let Some(panel) = self.panels.iter().find(|p| p.id == tb.panel_id)
-            {
-                let panel_id = tb.panel_id;
-                let (title, tag) = self.source_labels_for(&panel.source_id);
-                let extras = self.extras_for(panel_id);
-                let settings_open = self.settings_panel == Some(panel_id);
-                let hovered = hover_for(UiSurfaceKind::Toolbar);
-                let sig = hash_values(&[
-                    panel.id.0 as u64,
-                    hash_str(&title),
-                    hash_str(&tag),
-                    extras.pinned as u64,
-                    settings_open as u64,
-                    hover_sig(hovered),
-                ]);
-                if sig != self.last_toolbar_sig {
-                    self.last_toolbar_sig = sig;
-                    let buttons = build_toolbar_buttons(
-                        panel,
-                        &title,
-                        &tag,
-                        extras.pinned,
-                        settings_open,
-                    );
-                    Some(render_toolbar(&buttons, hovered))
-                } else {
-                    None
-                }
-            } else {
-                None
+        let placements = self.resolve_surfaces(now, head_pose, left_wrist, right_wrist);
+
+        // Render in the historical layer order. The final submission order is still decided by
+        // `sort_overlay_layers` from the explicit sort depths computed below.
+        for kind in UiSurfaceKind::RENDER_ORDER {
+            let Some(placement) = placements.iter().find(|p| p.kind == kind) else {
+                continue;
             };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, base_size, 1.0, p_rail, spec_rail);
-            let sort_depth = rail_info
-                .and_then(|tb| panel_depth(&self.panels, tb.panel_id))
-                .map_or_else(|| pose.position.distance(head_pose.position), |d| d - 0.01);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::Toolbar,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(TOOLBAR_TEX_W, TOOLBAR_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth,
-            });
-        }
-
-        // 2. Two-Column Panel Inspector Popover
-        let settings_info = self.settings_popover_pose(head_pose, left_wrist, right_wrist);
-        if let Some((_, p, sz)) = settings_info {
-            self.last_ui_poses.insert(UiSurfaceKind::PanelSettings, p);
-            self.last_ui_sizes.insert(UiSurfaceKind::PanelSettings, sz);
-        }
-        let (p_set, vis_set, spec_set) =
-            self.tick_ui_motion(UiSurfaceKind::PanelSettings, now, settings_info.is_some());
-        if vis_set
-            && p_set > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::PanelSettings)
-        {
-            let base_size = self
-                .last_ui_sizes
-                .get(&UiSurfaceKind::PanelSettings)
-                .copied()
-                .unwrap_or(SETTINGS_SIZE_M);
-            let updated_rgba = if let Some((panel_id, _, _)) = settings_info
-                && let Some(panel) = self.panels.iter().find(|p| p.id == panel_id)
-            {
-                let extras = self.extras_for(panel_id);
-                let hovered = hover_for(UiSurfaceKind::PanelSettings);
-                let curve_bucket = match panel.shape {
-                    OverlayShape::Quad => 0u64,
-                    OverlayShape::Cylinder { central_angle } => (central_angle * 100.0) as u64,
-                };
-                let scale_state = self.scale_state_for(panel);
-                let scale_sig = scale_state.map_or(0u64, |s| {
-                    ((s.scale_percent as u64) << 4)
-                        | ((s.can_decrease as u64) << 2)
-                        | ((s.can_increase as u64) << 1)
-                        | (s.is_modified as u64)
-                });
-                let sig = hash_values(&[
-                    panel.id.0 as u64,
-                    extras.pinned as u64,
-                    extras.move_locked as u64,
-                    (extras.brightness * 100.0) as u64,
-                    panel.anchor as u64,
-                    panel.interactive as u64,
-                    (panel.width_meters * 100.0) as u64,
-                    (panel.opacity * 100.0) as u64,
-                    curve_bucket,
-                    scale_sig,
-                    hover_sig(hovered),
-                ]);
-                if sig != self.last_settings_sig {
-                    self.last_settings_sig = sig;
-                    let buttons = build_settings_buttons(panel, extras, scale_state);
-                    Some(render_panel_settings(&buttons, hovered))
-                } else {
-                    None
-                }
-            } else {
-                None
+            let Some(base_pose) = placement.pose else {
+                continue;
             };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, base_size, 1.0, p_set, spec_set);
-            let sort_depth = settings_info
-                .and_then(|(id, _, _)| panel_depth(&self.panels, id))
-                .map_or_else(|| pose.position.distance(head_pose.position), |d| d - 0.02);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::PanelSettings,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(SETTINGS_TEX_W, SETTINGS_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth,
-            });
-        }
-
-        // 3. Ultra-Compact Single-Pill Wrist Watch
-        let watch_size = self.watch_size_m();
-        let wmenu_size = self.wrist_menu_size_m();
-        let kb_size = self.keyboard_size_m()
-            * ui_distance_scale(self.keyboard_pose.position, head_pose.position);
-        let np_size = self.numpad_size_m()
-            * ui_distance_scale(self.numpad_pose.position, head_pose.position);
-        let metrics_size = METRICS_SIZE_M
-            * ui_distance_scale(self.metrics_pose.position, head_pose.position);
-        let gs_size = GLOBAL_SETTINGS_SIZE_M
-            * ui_distance_scale(self.global_settings_pose.position, head_pose.position);
-        let notif_size = self.notif_size_m();
-        let watch_pose_live = self.wrist_watch_pose(head_pose, left_wrist, right_wrist);
-        if let Some(p) = watch_pose_live {
-            self.last_ui_poses.insert(UiSurfaceKind::WristWatch, p);
-        }
-        let want_watch = self.wrist_watch_wanted(now) && watch_pose_live.is_some();
-        let (p_watch, vis_watch, spec_watch) =
-            self.tick_ui_motion(UiSurfaceKind::WristWatch, now, want_watch);
-        let mut watch_sort_depth: Option<f32> = None;
-        if vis_watch
-            && p_watch > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::WristWatch)
-        {
-            let hovered = hover_for(UiSurfaceKind::WristWatch);
-            let session_mins = now.saturating_duration_since(self.session_start).as_secs() / 60;
-            let can_add = self.panels.len() < MAX_PANELS;
-            let time_sig = if self.prefs.wrist_show_seconds {
-                hash_str(&self.system_status.local_time_hhmmss)
-            } else {
-                hash_str(&self.system_status.local_time_hhmm)
-            };
-            let date_sig = if self.prefs.wrist_show_date {
-                hash_str(&self.system_status.local_date)
-            } else {
-                0
-            };
-            let sig = hash_values(&[
-                self.visible as u64,
-                can_add as u64,
-                self.keyboard_open as u64,
-                self.wrist_menu_open as u64,
-                self.hmd_battery_percent.unwrap_or(255) as u64,
-                session_mins,
-                self.prefs.wrist_show_date as u64,
-                self.prefs.wrist_show_seconds as u64,
-                time_sig,
-                date_sig,
-                hover_sig(hovered),
-            ]);
-            let updated_rgba = if sig != self.last_wrist_sig {
-                self.last_wrist_sig = sig;
-                let buttons = build_wrist_watch_buttons(
-                    self.visible,
-                    can_add,
-                    self.keyboard_open,
-                    self.wrist_menu_open,
-                );
-                Some(render_wrist_watch(
-                    &self.system_status,
-                    self.hmd_battery_percent,
-                    session_mins * 60,
-                    self.prefs.wrist_show_date,
-                    self.prefs.wrist_show_seconds,
-                    &buttons,
-                    hovered,
-                ))
-            } else {
-                None
-            };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, watch_size, 1.0, p_watch, spec_watch);
-            let sort_depth = pose.position.distance(head_pose.position);
-            watch_sort_depth = Some(sort_depth);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::WristWatch,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(WRIST_TEX_W, WRIST_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth,
-            });
-        }
-
-        // 4. Origin-Aware Wrist Quick Menu Popover
-        if let Some(wp) = watch_pose_live {
-            self.last_ui_poses
-                .insert(UiSurfaceKind::WristMenu, self.wrist_menu_pose(wp));
-        }
-        let want_wmenu = want_watch && self.wrist_menu_open;
-        let (p_wmenu, vis_wmenu, spec_wmenu) =
-            self.tick_ui_motion(UiSurfaceKind::WristMenu, now, want_wmenu);
-        if vis_wmenu
-            && p_wmenu > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::WristMenu)
-        {
-            let hovered = hover_for(UiSurfaceKind::WristMenu);
-            let prefs_active =
-                self.global_settings_open && self.global_settings_tab != SettingsTab::Layouts;
-            let layouts_active =
-                self.global_settings_open && self.global_settings_tab == SettingsTab::Layouts;
-            let sig = hash_values(&[
-                self.system_status.audio.muted as u64,
-                (self.system_status.audio.master_volume * 100.0) as u64,
-                self.metrics_open as u64,
-                prefs_active as u64,
-                layouts_active as u64,
-                hover_sig(hovered),
-            ]);
-            let updated_rgba = if sig != self.last_wrist_menu_sig {
-                self.last_wrist_menu_sig = sig;
-                let buttons = build_wrist_menu_buttons(
-                    self.system_status.audio.muted,
-                    self.system_status.audio.master_volume,
-                    self.metrics_open,
-                    prefs_active,
-                    layouts_active,
-                );
-                Some(render_wrist_menu(&buttons, hovered))
-            } else {
-                None
-            };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, wmenu_size, 1.0, p_wmenu, spec_wmenu);
-            let sort_depth = watch_sort_depth
-                .map_or_else(|| pose.position.distance(head_pose.position), |d| d - 0.01);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::WristMenu,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(WRIST_MENU_TEX_W, WRIST_MENU_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth,
-            });
-        }
-
-        // 5. Source Picker Popover
-        let picker_info = self.picker_popover_pose(head_pose, left_wrist, right_wrist);
-        if let Some((_, p, sz)) = picker_info {
-            self.last_ui_poses.insert(UiSurfaceKind::SourcePicker, p);
-            self.last_ui_sizes.insert(UiSurfaceKind::SourcePicker, sz);
-        }
-        let (p_pick, vis_pick, spec_pick) =
-            self.tick_ui_motion(UiSurfaceKind::SourcePicker, now, picker_info.is_some());
-        if vis_pick
-            && p_pick > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::SourcePicker)
-        {
-            let base_size = self
-                .last_ui_sizes
-                .get(&UiSurfaceKind::SourcePicker)
-                .copied()
-                .unwrap_or(PICKER_SIZE_M);
-            let updated_rgba = if picker_info.is_some() {
-                let hovered = hover_for(UiSurfaceKind::SourcePicker);
-                let title = "Select Monitor / Window";
-                let sig = hash_values(&[
-                    self.picker_page as u64,
-                    self.available_sources.len() as u64,
-                    hash_str(title),
-                    hover_sig(hovered),
-                ]);
-                if sig != self.last_picker_sig {
-                    self.last_picker_sig = sig;
-                    let buttons = build_picker_buttons(&self.available_sources, self.picker_page);
-                    Some(render_source_picker(title, &buttons, hovered))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, base_size, 1.0, p_pick, spec_pick);
-            let sort_depth = picker_info
-                .and_then(|(id, _, _)| panel_depth(&self.panels, id))
-                .map_or_else(|| pose.position.distance(head_pose.position), |d| d - 0.02);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::SourcePicker,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(PICKER_TEX_W, PICKER_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth,
-            });
-        }
-
-        // 6. Optical Slate Virtual Keyboard (Compact 75% / Full 100%, ANSI / JIS)
-        // Uses cached unhovered base pixels + O(1) dirty-rect hover patches!
-        if self.keyboard_open {
-            self.last_ui_poses
-                .insert(UiSurfaceKind::Keyboard, self.keyboard_pose);
-        }
-        let (p_kb, vis_kb, spec_kb) =
-            self.tick_ui_motion(UiSurfaceKind::Keyboard, now, self.keyboard_open);
-        if vis_kb
-            && p_kb > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Keyboard)
-        {
-            let hovered = hover_for(UiSurfaceKind::Keyboard);
-            let mode = self.prefs.keyboard_mode;
-            let tex_size = keyboard_tex_size(mode);
-            let base_sig = self.ensure_keyboard_buttons();
-            let upload = self.kb_pixel_cache.update(
-                tex_size,
-                base_sig,
-                hovered,
-                &self.cached_kb_buttons,
-                || render_keyboard(mode, &self.cached_kb_buttons, [None; 2]),
-                draw_keyboard_button,
-            );
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, kb_size, 1.0, p_kb, spec_kb);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::Keyboard,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: tex_size,
-                upload,
-                sort_depth: pose.position.distance(head_pose.position),
-            });
-        }
-
-        // 6b. Standalone Floating Numpad Overlay (O(1) dirty-rect hover patches)
-        if self.numpad_open {
-            self.last_ui_poses
-                .insert(UiSurfaceKind::Numpad, self.numpad_pose);
-        }
-        let (p_np, vis_np, spec_np) =
-            self.tick_ui_motion(UiSurfaceKind::Numpad, now, self.numpad_open);
-        if vis_np
-            && p_np > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Numpad)
-        {
-            let hovered = hover_for(UiSurfaceKind::Numpad);
-            let tex_size = UVec2::new(NUMPAD_TEX_W, NUMPAD_TEX_H);
-            let base_sig = self.ensure_numpad_buttons();
-            let upload = self.np_pixel_cache.update(
-                tex_size,
-                base_sig,
-                hovered,
-                &self.cached_np_buttons,
-                || render_numpad(&self.cached_np_buttons, [None; 2]),
-                draw_numpad_button,
-            );
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, np_size, 1.0, p_np, spec_np);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::Numpad,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: tex_size,
-                upload,
-                sort_depth: pose.position.distance(head_pose.position),
-            });
-        }
-
-        // 7. ALVR Live Telemetry & Statistics Panel
-        let want_metrics = self.metrics_open && (self.visible || self.metrics_pinned);
-        if want_metrics {
-            self.last_ui_poses
-                .insert(UiSurfaceKind::Metrics, self.metrics_pose);
-        }
-        let (p_met, vis_met, spec_met) =
-            self.tick_ui_motion(UiSurfaceKind::Metrics, now, want_metrics);
-        if vis_met
-            && p_met > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Metrics)
-        {
-            let hovered = hover_for(UiSurfaceKind::Metrics);
-            let atlas_res = self
-                .atlas_layout
-                .as_ref()
-                .map_or(UVec2::ZERO, |l| l.atlas_resolution);
-            let sig = hash_values(&[
-                self.metrics_pinned as u64,
-                self.prefs.telemetry_refresh_rate as u64,
-                (self.latest_metrics.total_latency_ms * 10.0) as u64,
-                (self.latest_metrics.client_fps * 10.0) as u64,
-                (self.latest_metrics.video_bitrate_mbps * 10.0) as u64,
-                self.latest_metrics.video_packets_per_sec as u64,
-                self.latency_history.len() as u64,
-                self.hmd_battery_percent.unwrap_or(255) as u64,
-                self.panels.len() as u64,
-                hover_sig(hovered),
-            ]);
-            let updated_rgba = if sig != self.last_metrics_sig {
-                self.last_metrics_sig = sig;
-                let lat_vec: Vec<f32> = self.latency_history.iter().copied().collect();
-                let fps_vec: Vec<f32> = self.fps_history.iter().copied().collect();
-                let buttons =
-                    build_metrics_buttons(self.metrics_pinned, self.prefs.telemetry_refresh_rate);
-                Some(render_metrics_panel(
-                    &self.latest_metrics,
-                    &lat_vec,
-                    &fps_vec,
-                    self.hmd_battery_percent,
-                    self.system_status.pc_battery_percent,
-                    atlas_res,
-                    self.panels.len(),
-                    &buttons,
-                    hovered,
-                ))
-            } else {
-                None
-            };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, metrics_size, 1.0, p_met, spec_met);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::Metrics,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(METRICS_TEX_W, METRICS_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth: pose.position.distance(head_pose.position),
-            });
-        }
-
-        // 8. Global Overlay Settings Panel
-        if self.global_settings_open {
-            self.last_ui_poses
-                .insert(UiSurfaceKind::GlobalSettings, self.global_settings_pose);
-        }
-        let (p_gs, vis_gs, spec_gs) =
-            self.tick_ui_motion(UiSurfaceKind::GlobalSettings, now, self.global_settings_open);
-        if vis_gs
-            && p_gs > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::GlobalSettings)
-        {
-            let hovered = hover_for(UiSurfaceKind::GlobalSettings);
-            let slot_counts = self.layout_store.slot_panel_counts();
-            let sig = hash_values(&[
-                self.global_settings_tab as u64,
-                self.prefs.dominant_hand as u64,
-                self.prefs.right_click_mode as u64,
-                self.prefs.reduced_motion as u64,
-                self.prefs.ui_haptics as u64,
-                self.prefs.ui_sounds as u64,
-                (self.prefs.pointer_smoothing * 100.0) as u64,
-                (self.prefs.scroll_speed * 100.0) as u64,
-                self.prefs.glance_sensitivity as u64,
-                (self.prefs.wrist_scale * 100.0) as u64,
-                self.prefs.wrist_pos_locked as u64,
-                self.prefs.wrist_show_date as u64,
-                self.prefs.wrist_show_seconds as u64,
-                self.prefs.orientation_mode as u64,
-                self.prefs.default_curved as u64,
-                (self.prefs.default_width_m * 100.0) as u64,
-                self.prefs.max_fps as u64,
-                self.prefs.keyboard_mode as u64,
-                self.prefs.keyboard_layout as u64,
-                (self.prefs.keyboard_scale * 100.0) as u64,
-                self.prefs.keyboard_auto_hide as u64,
-                self.prefs.auto_recenter_on_show as u64,
-                self.prefs.notifications_enabled as u64,
-                (self.prefs.notification_scale * 100.0) as u64,
-                self.prefs.notification_pos as u64,
-                self.prefs.low_battery_warn_pct as u64,
-                self.layout_store.active_slot as u64,
-                slot_counts[0] as u64,
-                slot_counts[1] as u64,
-                slot_counts[2] as u64,
-                slot_counts[3] as u64,
-                layout_feedback_sig,
-                hover_sig(hovered),
-            ]);
-            let updated_rgba = if sig != self.last_global_settings_sig {
-                self.last_global_settings_sig = sig;
-                let buttons = build_global_settings_buttons(
-                    self.global_settings_tab,
-                    &self.prefs,
-                    &slot_counts,
-                    layout_feedback,
-                );
-                Some(render_global_settings(
-                    self.global_settings_tab,
-                    &slot_counts,
-                    self.layout_store.active_slot,
-                    &buttons,
-                    hovered,
-                ))
-            } else {
-                None
-            };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, gs_size, 1.0, p_gs, spec_gs);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::GlobalSettings,
-                pose,
-                size_meters: size,
-                opacity,
-                texture_size: UVec2::new(GLOBAL_SETTINGS_TEX_W, GLOBAL_SETTINGS_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth: pose.position.distance(head_pose.position),
-            });
-        }
-
-        // 9. Toast Notification
-        while let Some((_, ts)) = self.notifications.front() {
-            if now.saturating_duration_since(*ts) >= NOTIFICATION_LIFETIME {
-                self.notifications.pop_front();
-            } else {
-                break;
+            // Toasts disappear immediately when the queue empties (no exit animation), matching
+            // the previous behavior where the render was gated on `has_notifications`.
+            if kind == UiSurfaceKind::Notification && !placement.want_open {
+                continue;
             }
-        }
-        let notif_active = self.notifications.back().cloned();
-        if notif_active.is_some() {
-            self.last_ui_poses
-                .insert(UiSurfaceKind::Notification, self.notification_pose(head_pose));
-        }
-        let (p_notif, vis_notif, spec_notif) =
-            self.tick_ui_motion(UiSurfaceKind::Notification, now, notif_active.is_some());
-        if vis_notif
-            && p_notif > 0.005
-            && let Some(&base_pose) = self.last_ui_poses.get(&UiSurfaceKind::Notification)
-        {
-            let updated_rgba = if let Some((notif, _)) = notif_active {
-                if self.last_notif_id != Some(notif.id) {
-                    self.last_notif_id = Some(notif.id);
-                    Some(render_notification(&notif))
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let (pose, size, opacity) =
-                apply_origin_motion(base_pose, notif_size, 1.0, p_notif, spec_notif);
-            surfaces.push(RenderUiSurface {
-                kind: UiSurfaceKind::Notification,
+            if placement.live_pose {
+                self.last_ui_poses.insert(kind, base_pose);
+            }
+            if placement.live_size {
+                self.last_ui_sizes.insert(kind, placement.size_meters);
+            }
+            let (progress, visible, spec) = self.tick_ui_motion(kind, now, placement.want_open);
+            if !(visible && progress > 0.005) {
+                continue;
+            }
+            let hovered = hover_for(kind);
+
+            let (texture_size, upload) = self.render_surface_upload(
+                kind,
+                now,
+                hovered,
+                &placements,
+                layout_feedback_sig,
+            );
+
+            let mut base_pose = base_pose;
+            let mut base_size = placement.size_meters;
+            if kind == UiSurfaceKind::Notification {
+                let count = self.notifications.len() as f32;
+                let unit_size = self.notif_size_m();
+                base_size = Vec2::new(unit_size.x, unit_size.y * count);
+                let shift = (count - 1.0) * unit_size.y * 0.5
+                    * match self.prefs.notification_pos {
+                        NotifPosition::BottomCenter => 1.0,
+                        NotifPosition::TopRight | NotifPosition::TopCenter => -1.0,
+                    };
+                base_pose.position += base_pose.orientation * Vec3::new(0.0, shift, 0.0);
+            }
+            let (pose, size_meters, opacity) =
+                apply_origin_motion(base_pose, base_size, 1.0, progress, spec);
+            let sort_depth = placement.sort_depth(
+                head_pose,
                 pose,
-                size_meters: size,
+                |id| panel_depth(&self.panels, id),
+                |k| rendered_depths.get(&k).copied(),
+            );
+            rendered_depths.insert(kind, sort_depth);
+            let layer = RenderLayer {
+                pose,
+                size_meters,
                 opacity,
-                texture_size: UVec2::new(NOTIF_TEX_W, NOTIF_TEX_H),
-                upload: updated_rgba.map(SurfaceUpload::Full),
-                sort_depth: pose.position.distance(head_pose.position),
-            });
+                sort_key: LayerSortKey::ui(sort_depth, surfaces.len()),
+                content: LayerContent::Ui(UiLayerContent {
+                    kind,
+                    texture_size,
+                    upload,
+                }),
+            };
+            surfaces.push(RenderUiSurface::from(layer));
         }
 
         surfaces
@@ -4125,7 +4560,10 @@ fn hash_str(s: &str) -> u64 {
 mod tests {
     use super::*;
     use crate::virtual_keys::{KEY_REPEAT_DELAY, KEY_REPEAT_INTERVAL};
-    use crate::ui_widgets::KeyboardLayout;
+    use crate::prefs::KeyboardLayout;
+    use crate::ui_widgets::{
+        build_keyboard_buttons, draw_keyboard_button, keyboard_tex_size, render_keyboard,
+    };
     use alvr_overlay_protocol::{AtlasTileLayout, CaptureSourceId};
 
     #[test]
@@ -4135,15 +4573,13 @@ mod tests {
             position: Vec3::new(0.0, 1.6, 0.0),
         };
         let mut mgr = OverlayManager::new(true, UVec2::new(3840, 2160), 60, None);
-        let mon_id = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-        };
-        let win_id = CaptureSourceId::Window { hwnd: 0x1234 };
+        let mon_id = CaptureSourceId(0);
+        let win_id = CaptureSourceId(0x1234);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![
                 CaptureSourceInfo {
                     id: mon_id.clone(),
+                    kind: CaptureSourceKind::Monitor,
                     title: "Display 1".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: true,
@@ -4156,6 +4592,7 @@ mod tests {
                 },
                 CaptureSourceInfo {
                     id: win_id.clone(),
+                    kind: CaptureSourceKind::Window,
                     title: "Editor".into(),
                     resolution: UVec2::new(1280, 720),
                     is_primary: false,
@@ -4208,13 +4645,11 @@ mod tests {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let src = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-        };
+        let src = CaptureSourceId(0);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
                 id: src.clone(),
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -4588,10 +5023,10 @@ mod tests {
             position: Vec3::new(0.0, 1.6, 0.0),
         };
         mgr.toggle_keyboard(head);
-        assert!(mgr.keyboard_open);
+        assert!(mgr.key_surface(KeySurface::Keyboard).open);
 
         let initial_scale = mgr.prefs.keyboard_scale;
-        let to_kb = (mgr.keyboard_pose.position - head.position).normalize();
+        let to_kb = (mgr.key_surface(KeySurface::Keyboard).pose.position - head.position).normalize();
         let aim_start = Pose {
             orientation: Quat::from_rotation_arc(Vec3::NEG_Z, to_kb),
             position: head.position,
@@ -4684,18 +5119,13 @@ mod tests {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let primary_src = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-        };
-        let secondary_src = CaptureSourceId::Monitor {
-            index: 1,
-            device_name: r"\\.\DISPLAY2".into(),
-        };
+        let primary_src = CaptureSourceId(0);
+        let secondary_src = CaptureSourceId(1);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![
                 CaptureSourceInfo {
                     id: primary_src.clone(),
+                    kind: CaptureSourceKind::Monitor,
                     title: "Display 1".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: true,
@@ -4703,6 +5133,7 @@ mod tests {
                 },
                 CaptureSourceInfo {
                     id: secondary_src.clone(),
+                    kind: CaptureSourceKind::Monitor,
                     title: "Display 2".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: false,
@@ -4793,7 +5224,11 @@ mod tests {
         mgr.execute_wrist_menu_action(now, WristMenuAction::ToggleMetrics, head);
         mgr.execute_wrist_menu_action(now, WristMenuAction::ToggleGlobalSettings, head);
         mgr.toggle_keyboard(head);
-        assert!(mgr.metrics_open && mgr.global_settings_open && mgr.keyboard_open);
+        assert!(
+            mgr.metrics_open
+                && mgr.global_settings_open
+                && mgr.key_surface(KeySurface::Keyboard).open
+        );
 
         let saved_pose = mgr.panels[0].local_pose;
         mgr.toggle_visibility(head);
@@ -4847,10 +5282,8 @@ mod tests {
             let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
             mgr.handle_server_packet(
                 OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
-                    id: CaptureSourceId::Monitor {
-                        index: 0,
-                        device_name: "DISPLAY1".into(),
-                    },
+                    id: CaptureSourceId(0),
+                    kind: CaptureSourceKind::Monitor,
                     title: "Display 1".into(),
                     resolution: UVec2::new(1920, 1080),
                     is_primary: true,
@@ -4886,13 +5319,11 @@ mod tests {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let src = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-        };
+        let src = CaptureSourceId(0);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
                 id: src.clone(),
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -4904,7 +5335,7 @@ mod tests {
         let now = Instant::now();
         mgr.pending_packets.clear();
 
-        // 1. Quest-only setting auto-saves immediately without pressing Save and does NOT spam UpdateHostConfig
+        // 1. Quest-only setting auto-saves immediately without pressing Save and does NOT spam UpdateSharedHostConfig
         mgr.execute_global_settings_action(
             now,
             GlobalSettingsAction::SetKeyboardLayout(KeyboardLayout::Jis),
@@ -4918,8 +5349,8 @@ mod tests {
         assert!(
             !mgr.pending_packets
                 .iter()
-                .any(|p| matches!(p, OverlayClientPacket::UpdateHostConfig(_))),
-            "Quest-only prefs must not emit UpdateHostConfig"
+                .any(|p| matches!(p, OverlayClientPacket::UpdateSharedHostConfig { .. })),
+            "Quest-only prefs must not emit UpdateSharedHostConfig"
         );
 
         // Shared host setting DOES sync to host
@@ -4927,12 +5358,12 @@ mod tests {
         assert!(
             mgr.pending_packets
                 .iter()
-                .any(|p| matches!(p, OverlayClientPacket::UpdateHostConfig(c) if c.max_fps == 30)),
-            "Shared max_fps change must emit UpdateHostConfig"
+                .any(|p| matches!(p, OverlayClientPacket::UpdateSharedHostConfig { max_fps: 30, .. })),
+            "Shared max_fps change must emit UpdateSharedHostConfig"
         );
 
         // Receiving PC HostConfig updates shared fields without clobbering Quest-only settings
-        let mut pc_cfg = OverlayHostConfig::default();
+        let mut pc_cfg = SharedHostConfig::default();
         pc_cfg.max_fps = 60;
         pc_cfg.notifications_enabled = false;
         mgr.handle_server_packet(OverlayServerPacket::HostConfig(pc_cfg), head);
@@ -4999,13 +5430,11 @@ mod tests {
             orientation: Quat::IDENTITY,
             position: Vec3::new(-0.04, 1.48, -0.34),
         });
-        let src = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-        };
+        let src = CaptureSourceId(0);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
                 id: src.clone(),
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -5101,13 +5530,11 @@ mod tests {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let src = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: r"\\.\DISPLAY1".into(),
-        };
+        let src = CaptureSourceId(0);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
                 id: src.clone(),
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -5362,13 +5789,11 @@ mod tests {
             orientation: Quat::IDENTITY,
             position: Vec3::new(0.0, 1.6, 0.0),
         };
-        let src = CaptureSourceId::Monitor {
-            index: 0,
-            device_name: "DISPLAY1".into(),
-        };
+        let src = CaptureSourceId(0);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
                 id: src,
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -5500,9 +5925,10 @@ mod tests {
     }
 
     fn kb_button_uv(mgr: &mut OverlayManager, action: KeyboardAction) -> Vec2 {
-        mgr.ensure_keyboard_buttons();
+        mgr.ensure_key_surface_buttons(KeySurface::Keyboard);
         let btn = mgr
-            .cached_kb_buttons
+            .key_surface(KeySurface::Keyboard)
+            .buttons
             .iter()
             .find(|b| b.action == action)
             .unwrap_or_else(|| panic!("{action:?} key"));
@@ -5685,10 +6111,8 @@ mod tests {
         let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
-                id: CaptureSourceId::Monitor {
-                    index: 0,
-                    device_name: "DISPLAY1".into(),
-                },
+                id: CaptureSourceId(0),
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -5752,14 +6176,10 @@ mod tests {
         assert!(!mgr.prefs.wrist_show_seconds);
         assert_eq!(
             mgr.prefs.telemetry_refresh_rate,
-            crate::ui_widgets::TelemetryRefreshRate::Hz2
+            crate::prefs::TelemetryRefreshRate::Hz2
         );
-        // Initial packet queue includes default metrics interval
-        assert!(mgr.pending_packets.iter().any(|p| matches!(
-            p,
-            OverlayClientPacket::SetMetricsIntervalMs(500)
-        )));
-        mgr.pending_packets.clear();
+        // Initial telemetry interval is handed to the frontend separately from overlay packets.
+        assert_eq!(mgr.take_metrics_interval_request(), Some(500));
 
         // Toggle wrist date & seconds via GlobalSettings actions
         mgr.execute_global_settings_action(now, GlobalSettingsAction::SetWristShowDate(true), head);
@@ -5790,12 +6210,9 @@ mod tests {
         );
         assert_eq!(
             mgr.prefs.telemetry_refresh_rate,
-            crate::ui_widgets::TelemetryRefreshRate::Hz4
+            crate::prefs::TelemetryRefreshRate::Hz4
         );
-        assert!(mgr.pending_packets.iter().any(|p| matches!(
-            p,
-            OverlayClientPacket::SetMetricsIntervalMs(250)
-        )));
+        assert_eq!(mgr.take_metrics_interval_request(), Some(250));
         assert_eq!(mgr.ui_buttons(UiSurfaceKind::Metrics)[0].label, "4 Hz");
     }
 
@@ -5808,10 +6225,8 @@ mod tests {
         let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
         mgr.handle_server_packet(
             OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
-                id: CaptureSourceId::Monitor {
-                    index: 0,
-                    device_name: "DISPLAY1".into(),
-                },
+                id: CaptureSourceId(0),
+                kind: CaptureSourceKind::Monitor,
                 title: "Display 1".into(),
                 resolution: UVec2::new(1920, 1080),
                 is_primary: true,
@@ -5972,6 +6387,176 @@ mod tests {
             !pkts_hidden
                 .iter()
                 .any(|p| matches!(p, OverlayClientPacket::Pointer(_)))
+        );
+    }
+
+    #[test]
+    fn closing_one_key_surface_releases_only_its_keys_until_the_last_surface_closes() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.toggle_keyboard(head);
+        mgr.toggle_numpad(head);
+        assert!(mgr.key_surface(KeySurface::Keyboard).open);
+        assert!(mgr.key_surface(KeySurface::Numpad).open);
+
+        let t0 = Instant::now();
+        mgr.pending_packets.clear();
+        mgr.vkeys
+            .press_modifier(&mut mgr.pending_packets, t0, 0, Modifier::Alt);
+        mgr.vkeys.press_key(
+            &mut mgr.pending_packets,
+            t0,
+            0,
+            KeySlot {
+                surface: KeySurface::Keyboard,
+                button: 1,
+            },
+            0x41,
+        );
+        mgr.vkeys.press_key(
+            &mut mgr.pending_packets,
+            t0,
+            1,
+            KeySlot {
+                surface: KeySurface::Numpad,
+                button: 1,
+            },
+            0x60,
+        );
+        mgr.pending_packets.clear();
+
+        // Closing the numpad releases only the numpad key; the keyboard key and held modifier stay.
+        mgr.close_key_surface(KeySurface::Numpad);
+        assert!(!mgr.key_surface(KeySurface::Numpad).open);
+        assert!(mgr.key_surface(KeySurface::Keyboard).open);
+        assert_eq!(key_events(&mgr), vec![(0x60, false)]);
+        assert!(mgr.vkeys.is_down(Modifier::Alt));
+
+        // Closing the last key surface releases its key and then the remaining modifier.
+        mgr.pending_packets.clear();
+        mgr.close_key_surface(KeySurface::Keyboard);
+        assert_eq!(key_events(&mgr), vec![(0x41, false), (0x12, false)]);
+        assert!(!mgr.vkeys.is_down(Modifier::Alt));
+    }
+
+    #[test]
+    fn explicit_layer_sort_key_preserves_panel_before_ui_and_popover_above_owner() {
+        use std::cmp::Ordering;
+
+        let far_panel = LayerSortKey::panel(2.0, 5);
+        let near_panel = LayerSortKey::panel(1.0, 0);
+        let same_depth_ui = LayerSortKey::ui(2.0, 0);
+        assert_eq!(
+            far_panel.cmp_back_to_front(&same_depth_ui),
+            Ordering::Less,
+            "farther layers sort first and panels sort before UI at equal depth"
+        );
+        assert_eq!(
+            near_panel.cmp_back_to_front(&far_panel),
+            Ordering::Greater,
+            "nearer layers sort last (drawn in front)"
+        );
+
+        // An attached popover's explicit sort anchor keeps it just in front of its owning panel.
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let popover = SurfacePlacement {
+            kind: UiSurfaceKind::PanelSettings,
+            pose: None,
+            size_meters: Vec2::new(1.0, 1.0),
+            owner: Some(OverlayId(1)),
+            want_open: true,
+            hit_test: true,
+            live_pose: true,
+            live_size: true,
+            sort_anchor: SurfaceSortAnchor::Panel {
+                id: OverlayId(1),
+                bias: 0.02,
+            },
+        };
+        let animated_pose = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, -1.0),
+        };
+        let depth = popover.sort_depth(
+            head,
+            animated_pose,
+            |id| (id == OverlayId(1)).then_some(2.0),
+            |_| None,
+        );
+        assert!((depth - 1.98).abs() < 1e-6, "got {depth}");
+    }
+
+    #[test]
+    fn device_caps_are_hard_upper_bounds_for_shared_host_config() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(1920, 1080), 30, None);
+        assert_eq!(mgr.max_atlas_resolution, UVec2::new(1920, 1080));
+        assert_eq!(mgr.effective_max_fps(), 30);
+
+        mgr.handle_server_packet(
+            OverlayServerPacket::HostConfig(SharedHostConfig {
+                max_fps: 60,
+                max_atlas_resolution: UVec2::new(2560, 1440),
+                notifications_enabled: true,
+            }),
+            head,
+        );
+        // The headset pref mirrors the shared host value, but the wire request is capped.
+        assert_eq!(mgr.prefs.max_fps, 60);
+        assert_eq!(mgr.effective_max_fps(), 30);
+        assert_eq!(mgr.max_atlas_resolution, UVec2::new(1920, 1080));
+
+        mgr.pending_packets.clear();
+        mgr.sync_active_tiles();
+        assert!(mgr.pending_packets.iter().any(|packet| matches!(
+            packet,
+            OverlayClientPacket::SetActiveTiles {
+                max_atlas_resolution,
+                max_fps: 30,
+                ..
+            } if *max_atlas_resolution == UVec2::new(1920, 1080)
+        )));
+    }
+
+    #[test]
+    fn panel_keeps_cached_title_when_its_source_is_unavailable() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        let source = CaptureSourceInfo {
+            id: CaptureSourceId(7),
+            kind: CaptureSourceKind::Monitor,
+            title: "Display 1".into(),
+            resolution: UVec2::new(1920, 1080),
+            is_primary: true,
+            scale_state: None,
+        };
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![source]),
+            head,
+        );
+        assert!(mgr.add_primary_panel(head));
+        assert_eq!(
+            mgr.source_labels_for(&mgr.panels[0]),
+            ("Display 1".into(), "Primary".into())
+        );
+
+        mgr.handle_server_packet(OverlayServerPacket::AvailableSources(vec![]), head);
+        assert_eq!(mgr.panels.len(), 1, "the panel must remain after source loss");
+        assert_eq!(
+            mgr.source_labels_for(&mgr.panels[0]),
+            ("Display 1".into(), "Unavailable".into())
         );
     }
 }

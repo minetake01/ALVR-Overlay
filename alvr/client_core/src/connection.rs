@@ -23,8 +23,9 @@ use alvr_packets::{
 use alvr_session::{SocketTransport, settings_schema::Switch};
 use alvr_sockets::{
     HandshakeConnection, KEEPALIVE_INTERVAL, KEEPALIVE_TIMEOUT, PeerType, ServerConnectionResult,
-    SocketConnection, SocketConnectionConfig, StreamSender,
+    SocketConnection, SocketConnectionConfig, StreamReceiver, StreamSender,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use std::{
     collections::VecDeque,
     sync::{Arc, mpsc},
@@ -57,6 +58,100 @@ const MAX_UNREAD_PACKETS: usize = 10; // Applies per stream
 const VIDEO_FRAME_METADATA_HISTORY_SIZE: usize = 128;
 
 pub type DecoderCallback = dyn FnMut(Duration, &[u8]) -> bool + Send;
+pub type OverlayDecoderCallback = dyn FnMut(Duration, u64, &[u8]) -> bool + Send;
+
+trait VideoPacketHeaderExt: Serialize + DeserializeOwned + Send + 'static {
+    fn is_idr(&self) -> bool;
+    fn timestamp(&self) -> Duration;
+}
+
+impl VideoPacketHeaderExt for VideoPacketHeader {
+    fn is_idr(&self) -> bool {
+        self.is_idr
+    }
+
+    fn timestamp(&self) -> Duration {
+        self.timestamp
+    }
+}
+
+impl VideoPacketHeaderExt for OverlayVideoPacketHeader {
+    fn is_idr(&self) -> bool {
+        self.is_idr
+    }
+
+    fn timestamp(&self) -> Duration {
+        self.timestamp
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VideoStreamRole {
+    Main,
+    Overlay,
+}
+
+fn request_video_idr(ctx: &ConnectionContext, role: VideoStreamRole) {
+    if let Some(sender) = &mut *ctx.control_sender.lock() {
+        let packet = match role {
+            VideoStreamRole::Main => ClientControlPacket::RequestIdr,
+            VideoStreamRole::Overlay => {
+                ClientControlPacket::Overlay(OverlayClientPacket::RequestIdr)
+            }
+        };
+        sender.send_header(&packet).ok();
+    }
+}
+
+/// Shared receive state machine for the main video stream and the auxiliary overlay atlas stream.
+/// The streams differ only in their header type, IDR request packet and glitch policy.
+fn spawn_video_receive_thread<H: VideoPacketHeaderExt>(
+    ctx: Arc<ConnectionContext>,
+    mut receiver: StreamReceiver<H>,
+    role: VideoStreamRole,
+    avoid_video_glitching: bool,
+    mut on_frame: impl FnMut(&ConnectionContext, &H, &[u8]) -> bool + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut stream_corrupted = true;
+        while is_streaming(&ctx) {
+            let data = match receiver.recv(STREAMING_RECV_TIMEOUT) {
+                Ok(data) => data,
+                Err(ConnectionError::TryAgain(_)) => continue,
+                Err(ConnectionError::Other(_)) => return,
+            };
+            let Ok((header, nal)) = data.get() else {
+                return;
+            };
+
+            if role == VideoStreamRole::Main
+                && let Some(stats) = &mut *ctx.statistics_manager.lock()
+            {
+                stats.report_video_packet_received(header.timestamp());
+            }
+
+            if header.is_idr() {
+                stream_corrupted = false;
+            } else if data.had_packet_loss() {
+                stream_corrupted = true;
+                request_video_idr(&ctx, role);
+                warn!("Network dropped {role:?} video packet");
+            }
+
+            if !stream_corrupted || !avoid_video_glitching {
+                let submitted = on_frame(&ctx, &header, nal);
+                if !submitted {
+                    stream_corrupted = true;
+                    request_video_idr(&ctx, role);
+                    warn!("Dropped {role:?} video packet. Reason: Decoder saturation");
+                }
+            } else {
+                request_video_idr(&ctx, role);
+                warn!("Dropped {role:?} video packet. Reason: Waiting for IDR frame");
+            }
+        }
+    })
+}
 
 #[derive(Default)]
 pub struct ConnectionContext {
@@ -67,7 +162,7 @@ pub struct ConnectionContext {
     pub statistics_sender: Mutex<Option<StreamSender<ClientStatistics>>>,
     pub statistics_manager: Mutex<Option<StatisticsManager>>,
     pub decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
-    pub overlay_decoder_callback: Mutex<Option<Box<DecoderCallback>>>,
+    pub overlay_decoder_callback: Mutex<Option<Box<OverlayDecoderCallback>>>,
     pub video_frame_metadata_queue: Mutex<VecDeque<(Duration, VideoFrameMetadata)>>,
     pub max_prediction: RwLock<Duration>,
 }
@@ -239,144 +334,58 @@ fn connection_pipeline(
 
     // ---------- VIDEO STREAM ----------
 
-    let video_receive_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-
-        ctx.video_frame_metadata_queue.lock().clear();
-
-        let mut video_receiver = socket.subscribe_to_stream::<VideoPacketHeader>(
+    ctx.video_frame_metadata_queue.lock().clear();
+    let video_receive_thread = spawn_video_receive_thread(
+        Arc::clone(&ctx),
+        socket.subscribe_to_stream::<VideoPacketHeader>(
             VIDEO,
             preferred_transports.video,
             MAX_UNREAD_PACKETS,
-        );
-        move || {
-            let mut stream_corrupted = true;
-            while is_streaming(&ctx) {
-                let data = match video_receiver.recv(STREAMING_RECV_TIMEOUT) {
-                    Ok(data) => data,
-                    Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
-                };
-                let Ok((header, nal)) = data.get() else {
-                    return;
-                };
+        ),
+        VideoStreamRole::Main,
+        settings.connection.avoid_video_glitching,
+        |ctx, header, nal| {
+            // Metadata must be available before the decoder can return this frame.
+            {
+                let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
+                queue_mut.push_back((
+                    header.timestamp,
+                    VideoFrameMetadata {
+                        view_params: header.global_view_params,
+                        foveation_center_shifts: header.foveation_center_shifts,
+                    },
+                ));
 
-                if let Some(stats) = &mut *ctx.statistics_manager.lock() {
-                    stats.report_video_packet_received(header.timestamp);
-                }
-
-                if header.is_idr {
-                    stream_corrupted = false;
-                } else if data.had_packet_loss() {
-                    stream_corrupted = true;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
-                    }
-                    warn!("Network dropped video packet");
-                }
-
-                if !stream_corrupted || !settings.connection.avoid_video_glitching {
-                    // Metadata must be available before the decoder can return this frame.
-                    {
-                        let queue_mut = &mut *ctx.video_frame_metadata_queue.lock();
-                        queue_mut.push_back((
-                            header.timestamp,
-                            VideoFrameMetadata {
-                                view_params: header.global_view_params,
-                                foveation_center_shifts: header.foveation_center_shifts,
-                            },
-                        ));
-
-                        while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
-                            queue_mut.pop_front();
-                        }
-                    }
-
-                    let submitted = ctx
-                        .decoder_callback
-                        .lock()
-                        .as_mut()
-                        .is_some_and(|callback| callback(header.timestamp, nal));
-
-                    if !submitted {
-                        stream_corrupted = true;
-                        if let Some(sender) = &mut *ctx.control_sender.lock() {
-                            sender.send_header(&ClientControlPacket::RequestIdr).ok();
-                        }
-                        warn!("Dropped video packet. Reason: Decoder saturation")
-                    }
-                } else {
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender.send_header(&ClientControlPacket::RequestIdr).ok();
-                    }
-                    warn!("Dropped video packet. Reason: Waiting for IDR frame")
+                while queue_mut.len() > VIDEO_FRAME_METADATA_HISTORY_SIZE {
+                    queue_mut.pop_front();
                 }
             }
-        }
-    });
+
+            ctx.decoder_callback
+                .lock()
+                .as_mut()
+                .is_some_and(|callback| callback(header.timestamp, nal))
+        },
+    );
 
     // ---------- OVERLAY VIDEO STREAM ----------
 
-    let overlay_video_receive_thread = thread::spawn({
-        let ctx = Arc::clone(&ctx);
-        let mut overlay_receiver = socket.subscribe_to_stream::<OverlayVideoPacketHeader>(
+    let overlay_video_receive_thread = spawn_video_receive_thread(
+        Arc::clone(&ctx),
+        socket.subscribe_to_stream::<OverlayVideoPacketHeader>(
             OVERLAY_VIDEO,
             preferred_transports.video,
             MAX_UNREAD_PACKETS,
-        );
-        move || {
-            let mut stream_corrupted = true;
-            while is_streaming(&ctx) {
-                let data = match overlay_receiver.recv(STREAMING_RECV_TIMEOUT) {
-                    Ok(data) => data,
-                    Err(ConnectionError::TryAgain(_)) => continue,
-                    Err(ConnectionError::Other(_)) => return,
-                };
-                let Ok((header, nal)) = data.get() else {
-                    return;
-                };
-
-                if header.is_idr {
-                    stream_corrupted = false;
-                } else if data.had_packet_loss() {
-                    stream_corrupted = true;
-                    if let Some(sender) = &mut *ctx.control_sender.lock() {
-                        sender
-                            .send_header(&ClientControlPacket::Overlay(
-                                OverlayClientPacket::RequestIdr,
-                            ))
-                            .ok();
-                    }
-                    warn!("Network dropped overlay video packet");
-                }
-
-                if !stream_corrupted {
-                    let submitted = ctx
-                        .overlay_decoder_callback
-                        .lock()
-                        .as_mut()
-                        .is_some_and(|callback| callback(header.timestamp, nal));
-
-                    if !submitted {
-                        stream_corrupted = true;
-                        if let Some(sender) = &mut *ctx.control_sender.lock() {
-                            sender
-                                .send_header(&ClientControlPacket::Overlay(
-                                    OverlayClientPacket::RequestIdr,
-                                ))
-                                .ok();
-                        }
-                    }
-                } else if let Some(sender) = &mut *ctx.control_sender.lock() {
-                    sender
-                        .send_header(&ClientControlPacket::Overlay(
-                            OverlayClientPacket::RequestIdr,
-                        ))
-                        .ok();
-                }
-            }
-        }
-    });
+        ),
+        VideoStreamRole::Overlay,
+        true,
+        |ctx, header, nal| {
+            ctx.overlay_decoder_callback
+                .lock()
+                .as_mut()
+                .is_some_and(|callback| callback(header.timestamp, header.layout_version, nal))
+        },
+    );
 
     // ---------- GAME AUDIO STREAM ----------
 
@@ -569,6 +578,11 @@ fn connection_pipeline(
                         event_queue
                             .lock()
                             .push_back(ClientCoreEvent::Overlay(packet));
+                    }
+                    Ok(ServerControlPacket::StreamMetrics(snapshot)) => {
+                        event_queue
+                            .lock()
+                            .push_back(ClientCoreEvent::StreamMetrics(snapshot));
                     }
                     Ok(ServerControlPacket::StartStream) => {
                         error!("Unexpected StartStream paceket");

@@ -580,6 +580,11 @@ pub fn entry_point() {
                             stream.update_real_time_config(&config);
                         }
                     }
+                    ClientCoreEvent::StreamMetrics(snapshot) => {
+                        if let Some(stream) = &mut stream_context {
+                            stream.handle_stream_metrics(snapshot);
+                        }
+                    }
                     ClientCoreEvent::Overlay(packet) => {
                         if let Some(stream) = &mut stream_context {
                             stream.handle_overlay_packet(packet);

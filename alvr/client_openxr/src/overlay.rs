@@ -17,8 +17,8 @@ use alvr_graphics::{
 };
 use alvr_overlay_client::{
     CYLINDER_MAX_ANGLE_RAD, CYLINDER_MIN_ANGLE_RAD, OrderedOverlayLayer, OverlayManager,
-    RenderOverlayPanel, RenderUiSurface, SurfaceUpload, UiSurfaceKind, cylinder_layer_pose,
-    cylinder_radius, laser, sort_overlay_layers,
+    OverlayShape, RenderOverlayPanel, RenderUiSurface, SurfaceUpload, UiSurfaceKind,
+    cylinder_layer_pose, cylinder_radius, laser, sort_overlay_layers,
     ui_widgets::{
         GLOBAL_SETTINGS_TEX_H, GLOBAL_SETTINGS_TEX_W, KEYBOARD_COMPACT_TEX_H,
         KEYBOARD_COMPACT_TEX_W, METRICS_TEX_H, METRICS_TEX_W, NOTIF_TEX_H, NOTIF_TEX_W,
@@ -26,12 +26,13 @@ use alvr_overlay_client::{
         TOOLBAR_TEX_H, TOOLBAR_TEX_W, WRIST_MENU_TEX_H, WRIST_MENU_TEX_W, WRIST_TEX_H, WRIST_TEX_W,
     },
 };
-use alvr_overlay_protocol::{OverlayDecoderConfig, OverlayServerPacket, OverlayShape};
+use alvr_overlay_protocol::{OverlayDecoderConfig, OverlayServerPacket};
+use alvr_packets::StreamMetricsSnapshot;
 use alvr_session::MediacodecProperty;
 use alvr_system_info::Platform;
 use openxr as xr;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     ptr,
     rc::Rc,
     sync::Arc,
@@ -133,6 +134,8 @@ pub struct OpenXrOverlayPipeline {
     beam_swapchain: xr::Swapchain<xr::OpenGlEs>,
     ui_renderer: OverlayUiRenderer,
     ui_slots: HashMap<UiSurfaceKind, UiSwapchainSlot>,
+    /// `(decoder timestamp, atlas layout version)` queued for decoded frames.
+    frame_versions: Arc<Mutex<VecDeque<(Duration, u64)>>>,
     supports_cylinder: bool,
     supports_color_scale: bool,
     layer_settings: Option<Box<xr::sys::CompositionLayerSettingsFB>>,
@@ -321,6 +324,7 @@ impl OpenXrOverlayPipeline {
             beam_swapchain,
             ui_renderer,
             ui_slots,
+            frame_versions: Arc::new(Mutex::new(VecDeque::new())),
             supports_cylinder,
             supports_color_scale,
             layer_settings,
@@ -345,6 +349,10 @@ impl OpenXrOverlayPipeline {
             self.reinitialize_decoder_and_swapchain(core_ctx, cfg);
         }
         self.manager.lock().handle_server_packet(packet, head_pose);
+    }
+
+    pub fn handle_stream_metrics(&mut self, snapshot: StreamMetricsSnapshot) {
+        self.manager.lock().handle_stream_metrics(snapshot);
     }
 
     fn reinitialize_decoder_and_swapchain(
@@ -381,10 +389,21 @@ impl OpenXrOverlayPipeline {
             });
             self.decoder = Some((new_config, source));
             self.has_decoded_frame = false;
+            self.frame_versions.lock().clear();
 
-            core_ctx.set_overlay_decoder_input_callback(Box::new(move |timestamp, buffer| {
-                sink.push_nal(timestamp, buffer)
-            }));
+            let pending_versions = Arc::clone(&self.frame_versions);
+            core_ctx.set_overlay_decoder_input_callback(Box::new(
+                move |timestamp, layout_version, buffer| {
+                    {
+                        let mut versions = pending_versions.lock();
+                        versions.push_back((timestamp, layout_version));
+                        while versions.len() > 64 {
+                            versions.pop_front();
+                        }
+                    }
+                    sink.push_nal(timestamp, buffer)
+                },
+            ));
         }
 
         if self.atlas_resolution != cfg.atlas_resolution || self.atlas_swapchain.is_none() {
@@ -446,17 +465,39 @@ impl OpenXrOverlayPipeline {
         #[cfg(not(target_os = "android"))]
         let _ = &mut self.last_battery_poll;
 
+        let current_layout_version = self.manager.lock().atlas_layout_version();
         if let Some((_, source)) = &mut self.decoder
-            && let Some((_ts, buffer_ptr)) = source.get_frame()
+            && let Some((timestamp, buffer_ptr)) = source.get_frame()
             && !buffer_ptr.is_null()
-            && let (Some(swapchain), Some(renderer)) =
-                (&mut self.atlas_swapchain, &self.atlas_renderer)
         {
-            let idx = swapchain.acquire_image().unwrap();
-            swapchain.wait_image(xr::Duration::INFINITE).unwrap();
-            renderer.render(buffer_ptr, idx);
-            swapchain.release_image().unwrap();
-            self.has_decoded_frame = true;
+            let frame_layout_version = {
+                let mut versions = self.frame_versions.lock();
+                versions
+                    .iter()
+                    .position(|(queued_timestamp, _)| *queued_timestamp == timestamp)
+                    .map(|position| {
+                        let version = versions[position].1;
+                        for _ in 0..=position {
+                            versions.pop_front();
+                        }
+                        version
+                    })
+            };
+            let stale_frame = frame_layout_version
+                .zip(current_layout_version)
+                .is_some_and(|(frame_version, current_version)| {
+                    frame_version < current_version
+                });
+            if !stale_frame
+                && let (Some(swapchain), Some(renderer)) =
+                    (&mut self.atlas_swapchain, &self.atlas_renderer)
+            {
+                let idx = swapchain.acquire_image().unwrap();
+                swapchain.wait_image(xr::Duration::INFINITE).unwrap();
+                renderer.render(buffer_ptr, idx);
+                swapchain.release_image().unwrap();
+                self.has_decoded_frame = true;
+            }
         }
 
         let (panels_snapshot, ui_surfaces) = {

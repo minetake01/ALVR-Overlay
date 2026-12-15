@@ -2,7 +2,10 @@ use alvr_common::{
     Pose,
     glam::{Mat3, Quat, UVec2, Vec2, Vec3},
 };
-use alvr_overlay_protocol::{OrientationMode, OverlayAnchor, OverlayShape};
+use crate::{
+    model::{OverlayAnchor, OverlayShape},
+    prefs::OrientationMode,
+};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Ray {
@@ -26,6 +29,28 @@ pub struct HitResult {
     /// Normalized screen UV: `(0, 0)` is top-left, `(1, 1)` is bottom-right.
     pub uv: Vec2,
     pub world_point: Vec3,
+}
+
+/// Valid range for ray hits, shared by the quad/plane and cylinder pickers.
+const HIT_T_MIN: f32 = 0.02;
+const HIT_T_MAX: f32 = 15.0;
+
+/// Expresses a world-space ray in the local frame of `pose`.
+fn ray_in_local_frame(ray: Ray, pose: Pose) -> (Vec3, Vec3) {
+    let inv_rot = pose.orientation.inverse();
+    (
+        inv_rot * (ray.origin - pose.position),
+        inv_rot * ray.dir,
+    )
+}
+
+/// Builds the world-space hit result for a local-space hit.
+fn hit_from_local(ray: Ray, t: f32, uv: Vec2) -> HitResult {
+    HitResult {
+        distance: t,
+        uv,
+        world_point: ray.origin + ray.dir * t,
+    }
 }
 
 /// Computes `(width_meters, height_meters)` preserving source aspect ratio.
@@ -101,6 +126,64 @@ pub fn cylinder_sagitta(
     radius - (radius * radius - x * x).max(0.0).sqrt()
 }
 
+/// Shared quad intersection used by both the bounded quad picker and the unbounded plane picker.
+///
+/// `clamp_to_surface`: when `true` the hit is always returned (even outside the quad) with the
+/// world point clamped onto the surface and the (unclamped) UV exposed, which is what slider drags
+/// need to keep tracking the pointer. When `false`, out-of-bounds hits are rejected and the UV is
+/// clamped to the quad.
+fn intersect_ray_quad_impl(
+    ray: Ray,
+    panel_pose: Pose,
+    size_meters: Vec2,
+    clamp_to_surface: bool,
+) -> Option<HitResult> {
+    let (local_origin, local_dir) = ray_in_local_frame(ray, panel_pose);
+
+    if local_dir.z.abs() < 1e-5 {
+        return None;
+    }
+
+    let t = -local_origin.z / local_dir.z;
+    if t <= HIT_T_MIN || t > HIT_T_MAX {
+        return None;
+    }
+
+    let hit_local = local_origin + local_dir * t;
+    let half_w = size_meters.x * 0.5;
+    let half_h = size_meters.y * 0.5;
+    let inside = hit_local.x.abs() <= half_w && hit_local.y.abs() <= half_h;
+    if !clamp_to_surface && !inside {
+        return None;
+    }
+
+    let u = (hit_local.x / size_meters.x) + 0.5;
+    let v = 0.5 - (hit_local.y / size_meters.y);
+
+    let (uv, world_point) = if clamp_to_surface {
+        let clamped_local = Vec3::new(
+            hit_local.x.clamp(-half_w, half_w),
+            hit_local.y.clamp(-half_h, half_h),
+            0.0,
+        );
+        (
+            Vec2::new(u, v),
+            panel_pose.position + panel_pose.orientation * clamped_local,
+        )
+    } else {
+        (
+            Vec2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
+            ray.origin + ray.dir * t,
+        )
+    };
+
+    Some(HitResult {
+        distance: t,
+        uv,
+        world_point,
+    })
+}
+
 /// Intersects `ray` with the unbounded plane of a quad centered at `panel_pose` (local XY plane).
 /// Returns `(distance, unclamped_uv, clamped_world_point)` where `clamped_world_point` stays within
 /// the quad bounds for clean laser visuals during slider drags.
@@ -109,69 +192,12 @@ pub fn intersect_ray_quad_plane(
     panel_pose: Pose,
     size_meters: Vec2,
 ) -> Option<HitResult> {
-    let inv_rot = panel_pose.orientation.inverse();
-    let local_origin = inv_rot * (ray.origin - panel_pose.position);
-    let local_dir = inv_rot * ray.dir;
-
-    if local_dir.z.abs() < 1e-5 {
-        return None;
-    }
-
-    let t = -local_origin.z / local_dir.z;
-    if t <= 0.02 || t > 15.0 {
-        return None;
-    }
-
-    let hit_local = local_origin + local_dir * t;
-    let half_w = size_meters.x * 0.5;
-    let half_h = size_meters.y * 0.5;
-    let clamped_local = Vec3::new(
-        hit_local.x.clamp(-half_w, half_w),
-        hit_local.y.clamp(-half_h, half_h),
-        0.0,
-    );
-    let u = (hit_local.x / size_meters.x) + 0.5;
-    let v = 0.5 - (hit_local.y / size_meters.y);
-
-    Some(HitResult {
-        distance: t,
-        uv: Vec2::new(u, v),
-        world_point: panel_pose.position + panel_pose.orientation * clamped_local,
-    })
+    intersect_ray_quad_impl(ray, panel_pose, size_meters, true)
 }
 
 /// Intersects `ray` with a flat quad centered at `panel_pose` (local XY plane, facing `+Z`).
 pub fn intersect_ray_quad(ray: Ray, panel_pose: Pose, size_meters: Vec2) -> Option<HitResult> {
-    let inv_rot = panel_pose.orientation.inverse();
-    let local_origin = inv_rot * (ray.origin - panel_pose.position);
-    let local_dir = inv_rot * ray.dir;
-
-    // Require ray to approach the front face (moving toward -Z) or non-parallel.
-    if local_dir.z.abs() < 1e-5 {
-        return None;
-    }
-
-    let t = -local_origin.z / local_dir.z;
-    if t <= 0.02 || t > 15.0 {
-        return None;
-    }
-
-    let hit_local = local_origin + local_dir * t;
-    let half_w = size_meters.x * 0.5;
-    let half_h = size_meters.y * 0.5;
-
-    if hit_local.x.abs() > half_w || hit_local.y.abs() > half_h {
-        return None;
-    }
-
-    let u = (hit_local.x / size_meters.x) + 0.5;
-    let v = 0.5 - (hit_local.y / size_meters.y);
-
-    Some(HitResult {
-        distance: t,
-        uv: Vec2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
-        world_point: ray.origin + ray.dir * t,
-    })
+    intersect_ray_quad_impl(ray, panel_pose, size_meters, false)
 }
 
 /// Intersects `ray` with the interior of an OpenXR cylindrical overlay matching `cylinder_layer_pose`.
@@ -184,9 +210,7 @@ pub fn intersect_ray_cylinder(
     let angle = central_angle.clamp(CYLINDER_MIN_ANGLE_RAD, CYLINDER_MAX_ANGLE_RAD);
     let radius = cylinder_radius(size_meters.x, angle);
     let cyl_pose = cylinder_layer_pose(screen_center_pose, radius);
-    let inv_rot = cyl_pose.orientation.inverse();
-    let o = inv_rot * (ray.origin - cyl_pose.position);
-    let d = inv_rot * ray.dir;
+    let (o, d) = ray_in_local_frame(ray, cyl_pose);
 
     // Solve (o.x + t*d.x)^2 + (o.z + t*d.z)^2 = r^2
     let a = d.x * d.x + d.z * d.z;
@@ -208,7 +232,7 @@ pub fn intersect_ray_cylinder(
 
     let mut best: Option<HitResult> = None;
     for t in t_candidates {
-        if t <= 0.02 || t > 15.0 {
+        if t <= HIT_T_MIN || t > HIT_T_MAX {
             continue;
         }
         let hit_local = o + d * t;
@@ -223,11 +247,11 @@ pub fn intersect_ray_cylinder(
 
         let u = (theta / (2.0 * half_angle)) + 0.5;
         let v = 0.5 - (hit_local.y / size_meters.y);
-        let candidate = HitResult {
-            distance: t,
-            uv: Vec2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
-            world_point: ray.origin + ray.dir * t,
-        };
+        let candidate = hit_from_local(
+            ray,
+            t,
+            Vec2::new(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0)),
+        );
         if best.is_none_or(|b| candidate.distance < b.distance) {
             best = Some(candidate);
         }
@@ -471,6 +495,36 @@ mod tests {
         let right_hit = intersect_ray_cylinder(right_ray, panel, size, central_angle).unwrap();
         assert!(right_hit.uv.x > 0.7 && right_hit.uv.x < 1.0);
         assert!((right_hit.uv.y - 0.5).abs() < 1e-3);
+    }
+
+    #[test]
+    fn quad_plane_and_bounded_quad_agree_inside_and_differ_only_outside() {
+        let panel = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.5, -1.5),
+        };
+        let size = Vec2::new(1.6, 0.9);
+
+        let inside_ray = Ray {
+            origin: Vec3::new(0.1, 1.6, 0.0),
+            dir: Vec3::new(0.05, 0.02, -1.5).normalize(),
+        };
+        let bounded = intersect_ray_quad(inside_ray, panel, size).unwrap();
+        let plane = intersect_ray_quad_plane(inside_ray, panel, size).unwrap();
+        assert!((bounded.distance - plane.distance).abs() < 1e-5);
+        assert!((bounded.uv - plane.uv).length() < 1e-5);
+        assert!((bounded.world_point - plane.world_point).length() < 1e-5);
+
+        // Outside the quad: the bounded picker rejects it, the plane picker clamps the world
+        // point onto the surface while preserving the unclamped UV for slider drags.
+        let outside_ray = Ray {
+            origin: Vec3::new(0.0, 1.5, 0.0),
+            dir: Vec3::new(2.0, 0.0, -1.5).normalize(),
+        };
+        assert!(intersect_ray_quad(outside_ray, panel, size).is_none());
+        let plane_out = intersect_ray_quad_plane(outside_ray, panel, size).unwrap();
+        assert!(plane_out.uv.x > 1.0, "UV stays unclamped for drag tracking");
+        assert!((plane_out.world_point.x - 0.8).abs() < 1e-4, "world point clamps to edge");
     }
 
     #[test]

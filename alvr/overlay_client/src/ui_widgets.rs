@@ -1,97 +1,20 @@
 use crate::{
     geometry::CYLINDER_MAX_ANGLE_RAD,
+    model::{OverlayAnchor, OverlayPanelConfig, OverlayShape},
+    prefs::{
+        DominantHand, GlanceSensitivity, GlobalOverlayPrefs, KeyboardLayout, KeyboardMode,
+        NotifPosition, OrientationMode, PanelUiExtras, RightClickMode, TelemetryRefreshRate,
+    },
     ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas},
-    virtual_keys::ModifierIndicator,
+    virtual_keys::{KeySurface, ModifierIndicator},
 };
 use alvr_common::glam::{UVec2, Vec2};
-pub use alvr_overlay_protocol::{
-    DEFAULT_WRIST_OFFSET, DominantHand, GlanceSensitivity, KeyboardLayout, KeyboardMode,
-    NotifPosition, OrientationMode, OverlayHostConfig, RightClickMode, TelemetryRefreshRate,
-    VoiceLanguage, VoiceModelId, VoiceStatus,
-};
+use alvr_packets::StreamMetricsSnapshot;
+pub use alvr_overlay_protocol::{VoiceLanguage, VoiceModelId, VoiceStatus};
 use alvr_overlay_protocol::{
-    CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, OverlayAnchor,
-    OverlayId, OverlayPanelConfig, OverlayShape, ScaleStepDirection, SourceScaleState,
-    StreamMetricsSnapshot,
+    CaptureSourceId, CaptureSourceInfo, HostNotification, HostSystemStatus, OverlayId,
+    ScaleStepDirection, SourceScaleState,
 };
-use serde::{Deserialize, Serialize};
-
-/// Quest-side overlay preferences persisted locally in `overlay_prefs.json`.
-///
-/// Only `max_fps` and `notifications_enabled` are mirrored with PC `OverlayHostConfig`; all other
-/// fields are strictly local to the headset so PC Dashboard changes never overwrite them.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
-#[serde(default)]
-pub struct GlobalOverlayPrefs {
-    pub dominant_hand: DominantHand,
-    pub right_click_mode: RightClickMode,
-    pub reduced_motion: bool,
-    pub ui_haptics: bool,
-    pub ui_sounds: bool,
-    pub pointer_smoothing: f32,
-    pub scroll_speed: f32,
-    pub glance_sensitivity: GlanceSensitivity,
-    pub wrist_scale: f32,
-    pub wrist_offset: [f32; 3],
-    pub wrist_pos_locked: bool,
-    pub wrist_show_date: bool,
-    pub wrist_show_seconds: bool,
-    pub telemetry_refresh_rate: TelemetryRefreshRate,
-    pub orientation_mode: OrientationMode,
-    pub default_curved: bool,
-    pub default_width_m: f32,
-    pub max_fps: u32,
-    pub keyboard_mode: KeyboardMode,
-    pub keyboard_layout: KeyboardLayout,
-    pub keyboard_scale: f32,
-    pub keyboard_auto_hide: bool,
-    /// Opt-in: re-center world panels in front of the head whenever the overlay is shown again.
-    pub auto_recenter_on_show: bool,
-    pub notifications_enabled: bool,
-    pub notification_scale: f32,
-    pub notification_pos: NotifPosition,
-    pub low_battery_warn_pct: u8,
-}
-
-impl Default for GlobalOverlayPrefs {
-    fn default() -> Self {
-        Self::new(45, true)
-    }
-}
-
-impl GlobalOverlayPrefs {
-    pub fn new(default_max_fps: u32, supports_cylinder: bool) -> Self {
-        Self {
-            dominant_hand: DominantHand::Right,
-            right_click_mode: RightClickMode::TouchModTrigger,
-            reduced_motion: false,
-            ui_haptics: true,
-            ui_sounds: true,
-            pointer_smoothing: 0.40,
-            scroll_speed: 0.28,
-            glance_sensitivity: GlanceSensitivity::Normal,
-            wrist_scale: 1.0,
-            wrist_offset: DEFAULT_WRIST_OFFSET,
-            wrist_pos_locked: false,
-            wrist_show_date: false,
-            wrist_show_seconds: false,
-            telemetry_refresh_rate: TelemetryRefreshRate::Hz2,
-            orientation_mode: OrientationMode::Auto,
-            default_curved: supports_cylinder,
-            default_width_m: 1.35,
-            max_fps: default_max_fps.clamp(30, 60),
-            keyboard_mode: KeyboardMode::Compact,
-            keyboard_layout: KeyboardLayout::Ansi,
-            keyboard_scale: 1.0,
-            keyboard_auto_hide: true,
-            auto_recenter_on_show: false,
-            notifications_enabled: true,
-            notification_scale: 1.0,
-            notification_pos: NotifPosition::TopRight,
-            low_battery_warn_pct: 20,
-        }
-    }
-}
 
 pub const TOOLBAR_TEX_W: u32 = 500;
 pub const TOOLBAR_TEX_H: u32 = 72;
@@ -125,6 +48,14 @@ pub fn keyboard_tex_size(mode: KeyboardMode) -> UVec2 {
     match mode {
         KeyboardMode::Compact => UVec2::new(KEYBOARD_COMPACT_TEX_W, KEYBOARD_COMPACT_TEX_H),
         KeyboardMode::FullSize => UVec2::new(KEYBOARD_FULL_TEX_W, KEYBOARD_FULL_TEX_H),
+    }
+}
+
+/// Texture dimensions for one key surface. The numpad ignores the keyboard mode.
+pub fn key_surface_tex_size(surface: KeySurface, mode: KeyboardMode) -> UVec2 {
+    match surface {
+        KeySurface::Keyboard => keyboard_tex_size(mode),
+        KeySurface::Numpad => UVec2::new(NUMPAD_TEX_W, NUMPAD_TEX_H),
     }
 }
 
@@ -237,31 +168,6 @@ pub fn slider_fraction_from_rect(rect_uv: [f32; 4], uv: Vec2) -> f32 {
     let x0 = rect_uv[0] + pad;
     let x1 = (rect_uv[2] - pad).max(x0 + 1e-4);
     ((uv.x - x0) / (x1 - x0)).clamp(0.0, 1.0)
-}
-
-/// Client-only ergonomic flags layered on top of `OverlayPanelConfig`.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PanelUiExtras {
-    pub pinned: bool,
-    pub move_locked: bool,
-    pub brightness: f32,
-}
-
-impl Default for PanelUiExtras {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PanelUiExtras {
-    pub fn new() -> Self {
-        Self {
-            pinned: false,
-            move_locked: false,
-            brightness: 1.0,
-        }
-    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -387,7 +293,7 @@ pub enum PickerAction {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum KeyboardAction {
+pub enum KeyAction {
     VirtualKey(u16),
     ShortcutCopy,
     ShortcutPaste,
@@ -405,12 +311,10 @@ pub enum KeyboardAction {
     Close,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum NumpadAction {
-    VirtualKey(u16),
-    ToggleMoveLock,
-    Close,
-}
+/// Keyboard actions and numpad actions share one key-surface action model; the numpad simply
+/// never builds the keyboard-only variants.
+pub type KeyboardAction = KeyAction;
+pub type NumpadAction = KeyAction;
 
 pub fn hit_test_buttons<A: Clone>(buttons: &[UiButton<A>], uv: Vec2) -> Option<(usize, A)> {
     buttons
@@ -458,6 +362,40 @@ fn button_colors(style: ButtonStyle, hovered: bool) -> (Rgba, Option<Rgba>, Rgba
         _ => Rgba::TEXT_PRIMARY,
     };
     (bg, border, fg)
+}
+
+/// Paints the shared surface-button chrome (hover-aware fill + optional border) and returns the
+/// foreground color. Each surface only supplies its corner radius and border weight so the
+/// background/border/hover logic lives in one place.
+fn paint_button_chrome(
+    canvas: &mut UiCanvas,
+    rect_px: [f32; 4],
+    radius: f32,
+    border_width: f32,
+    style: ButtonStyle,
+    hovered: bool,
+) -> Rgba {
+    let [x, y, bw, bh] = rect_px;
+    let (bg, border, fg) = button_colors(style, hovered);
+    canvas.fill_rounded_rect(x, y, bw, bh, radius, bg);
+    if let Some(b) = border {
+        canvas.stroke_rounded_rect(x, y, bw, bh, radius, border_width, b);
+    }
+    fg
+}
+
+/// Shared slider card chrome: card background plus the hover rim.
+fn paint_slider_card(
+    canvas: &mut UiCanvas,
+    rect_px: [f32; 4],
+    radius: f32,
+    hovered: bool,
+) {
+    let [x, y, bw, bh] = rect_px;
+    canvas.fill_rounded_rect(x, y, bw, bh, radius, Rgba::CARD_BG);
+    if hovered {
+        canvas.stroke_rounded_rect(x, y, bw, bh, radius, 1.4, Rgba::HOVER_RIM);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -522,12 +460,7 @@ pub fn render_toolbar(
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
         let hovered = hovered_idx.contains(&Some(idx));
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-
-        canvas.fill_rounded_rect(x, y, bw, bh, 13.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 13.0, 1.5, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 13.0, 1.5, btn.style, hovered);
 
         if let Some(tag) = &btn.value_text {
             // Left status dot (Amber if pinned, Indigo-Sky otherwise)
@@ -815,10 +748,7 @@ pub fn render_panel_settings(
         let hovered = hovered_idx.contains(&Some(idx));
 
         if btn.style == ButtonStyle::Slider {
-            canvas.fill_rounded_rect(x, y, bw, bh, 12.0, Rgba::CARD_BG);
-            if hovered {
-                canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.4, Rgba::HOVER_RIM);
-            }
+            paint_slider_card(&mut canvas, [x, y, bw, bh], 12.0, hovered);
             let top_h = bh * 0.48;
             if let Some(icon) = btn.icon {
                 canvas.draw_icon(icon, x + 20.0, y + top_h * 0.56, 16.0, Rgba::TEXT_MUTED);
@@ -859,11 +789,7 @@ pub fn render_panel_settings(
             continue;
         }
 
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-        canvas.fill_rounded_rect(x, y, bw, bh, 10.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 10.0, 1.5, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 10.0, 1.5, btn.style, hovered);
 
         if let Some(state_txt) = &btn.value_text {
             if let Some(icon) = btn.icon {
@@ -1120,12 +1046,7 @@ pub fn render_wrist_watch(
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
         let hovered = hovered_idx.contains(&Some(idx));
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-
-        canvas.fill_rounded_rect(x, y, bw, bh, 20.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 20.0, 1.6, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 20.0, 1.6, btn.style, hovered);
         if let Some(icon) = btn.icon {
             canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 24.0, fg);
         }
@@ -1260,10 +1181,7 @@ pub fn render_wrist_menu(
         let hovered = hovered_idx.contains(&Some(idx));
 
         if btn.style == ButtonStyle::Slider {
-            canvas.fill_rounded_rect(x, y, bw, bh, 12.0, Rgba::CARD_BG);
-            if hovered {
-                canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.4, Rgba::HOVER_RIM);
-            }
+            paint_slider_card(&mut canvas, [x, y, bw, bh], 12.0, hovered);
             let top_h = bh * 0.46;
             canvas.draw_text_in_rect(&btn.label, x + 14.0, y + 2.0, 120.0, top_h, 15.0, FontWeight::Medium, Rgba::TEXT_MUTED, false);
             if let Some(val) = &btn.value_text {
@@ -1281,11 +1199,7 @@ pub fn render_wrist_menu(
             continue;
         }
 
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-        canvas.fill_rounded_rect(x, y, bw, bh, 12.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.5, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 12.0, 1.5, btn.style, hovered);
 
         if let Some(icon) = btn.icon {
             if btn.label.is_empty() {
@@ -1329,8 +1243,8 @@ pub fn build_picker_buttons(
     for (row, src) in sources.iter().skip(start).take(SOURCES_PER_PAGE).enumerate() {
         let y0 = 0.175 + row as f32 * 0.112;
         let y1 = y0 + 0.095;
-        let (icon, tag) = match &src.id {
-            CaptureSourceId::Monitor { .. } => (
+        let (icon, tag) = match src.kind {
+            alvr_overlay_protocol::CaptureSourceKind::Monitor => (
                 IconKind::Monitor,
                 format!(
                     "{}×{}{}",
@@ -1339,7 +1253,7 @@ pub fn build_picker_buttons(
                     if src.is_primary { "  Primary" } else { "" }
                 ),
             ),
-            CaptureSourceId::Window { .. } => (
+            alvr_overlay_protocol::CaptureSourceKind::Window => (
                 IconKind::Window,
                 format!("Window  {}×{}", src.resolution.x, src.resolution.y),
             ),
@@ -1395,12 +1309,7 @@ pub fn render_source_picker(
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
         let hovered = hovered_idx.contains(&Some(idx));
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-
-        canvas.fill_rounded_rect(x, y, bw, bh, 11.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 11.0, 1.5, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 11.0, 1.5, btn.style, hovered);
 
         if let Some(tag) = &btn.value_text {
             if let Some(icon) = btn.icon {
@@ -1658,6 +1567,191 @@ fn push_f_keys(out: &mut Vec<KeySpec>, start_col: f32, row: usize, grouped: bool
     }
 }
 
+/// Main alphanumeric block rows 1-3, shared by the compact and full-size keyboards. The compact
+/// keyboard adds one navigation key at column 15 of each row; the full-size keyboard leaves that
+/// column free (navigation lives in its dedicated cluster).
+fn push_main_rows(
+    keys: &mut Vec<KeySpec>,
+    layout: KeyboardLayout,
+    mut row_extras: [Option<KeySpec>; 3],
+) {
+
+    match layout {
+        KeyboardLayout::Ansi => {
+            keys.push(KeySpec::sym(0.0, 1, 1.0, "`", "~", 0xC0));
+            push_number_keys(keys, 1.0, 1, layout);
+            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "_", 0xBD));
+            keys.push(KeySpec::sym(12.0, 1, 1.0, "=", "+", 0xBB));
+            keys.push(KeySpec::icon_key(13.0, 1, 2.0, IconKind::Backspace, 0x08));
+            if let Some(extra) = row_extras[0].take() {
+                keys.push(extra);
+            }
+
+            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
+            push_alpha_row(keys, 1.5, 2, b"QWERTYUIOP");
+            keys.push(KeySpec::sym(11.5, 2, 1.0, "[", "{", 0xDB));
+            keys.push(KeySpec::sym(12.5, 2, 1.0, "]", "}", 0xDD));
+            keys.push(KeySpec::sym(13.5, 2, 1.5, "\\", "|", 0xDC));
+            if let Some(extra) = row_extras[1].take() {
+                keys.push(extra);
+            }
+
+            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "Caps", 0x14));
+            push_alpha_row(keys, 1.75, 3, b"ASDFGHJKL");
+            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", ":", 0xBA));
+            keys.push(KeySpec::sym(11.75, 3, 1.0, "'", "\"", 0xDE));
+            keys.push(KeySpec::icon_label_key(
+                12.75,
+                3,
+                2.25,
+                IconKind::CornerDownLeft,
+                "Enter",
+                0x0D,
+            ));
+            if let Some(extra) = row_extras[2].take() {
+                keys.push(extra);
+            }
+        }
+        KeyboardLayout::Jis => {
+            keys.push(KeySpec::mod_key(0.0, 1, 1.0, "半/全", 0xF3));
+            push_number_keys(keys, 1.0, 1, layout);
+            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "=", 0xBD));
+            keys.push(KeySpec::sym(12.0, 1, 1.0, "^", "~", 0xDE));
+            keys.push(KeySpec::sym(13.0, 1, 1.0, "¥", "|", 0xDC));
+            keys.push(KeySpec::icon_key(14.0, 1, 1.0, IconKind::Backspace, 0x08));
+            if let Some(extra) = row_extras[0].take() {
+                keys.push(extra);
+            }
+
+            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
+            push_alpha_row(keys, 1.5, 2, b"QWERTYUIOP");
+            keys.push(KeySpec::sym(11.5, 2, 1.0, "@", "`", 0xC0));
+            keys.push(KeySpec::sym(12.5, 2, 1.0, "[", "{", 0xDB));
+            // Single inverted-L JIS Enter spanning Row 2 (13.5..15.0) and Row 3 (13.75..15.0)
+            keys.push(KeySpec::jis_enter(13.5, 1.5, 13.75, 1.25));
+            if let Some(extra) = row_extras[1].take() {
+                keys.push(extra);
+            }
+
+            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "英数", 0xF0));
+            push_alpha_row(keys, 1.75, 3, b"ASDFGHJKL");
+            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", "+", 0xBB));
+            keys.push(KeySpec::sym(11.75, 3, 1.0, ":", "*", 0xBA));
+            keys.push(KeySpec::sym(12.75, 3, 1.0, "]", "}", 0xDD));
+            if let Some(extra) = row_extras[2].take() {
+                keys.push(extra);
+            }
+        }
+    }
+}
+
+fn push_ansi_fourth_row(keys: &mut Vec<KeySpec>, full: bool) {
+    keys.push(KeySpec::act(
+        0.0,
+        4,
+        2.25,
+        "Shift",
+        Some(IconKind::Shift),
+        KeyboardAction::ToggleShift,
+    ));
+    push_alpha_row(keys, 2.25, 4, b"ZXCVBNM");
+    keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
+    keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
+    keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
+    keys.push(KeySpec::act(
+        12.25,
+        4,
+        if full { 2.75 } else { 1.75 },
+        "Shift",
+        Some(IconKind::Shift),
+        KeyboardAction::ToggleShift,
+    ));
+    if !full {
+        keys.push(KeySpec::icon_key(14.0, 4, 1.0, IconKind::ArrowUp, 0x26));
+        keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
+    }
+}
+
+fn push_ansi_fifth_row(keys: &mut Vec<KeySpec>, full: bool) {
+    keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+    keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
+    keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+    keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
+    if full {
+        keys.push(KeySpec::act(10.0, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+        keys.push(KeySpec::act(11.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
+        keys.push(KeySpec::mod_key(12.5, 5, 1.25, "Menu", 0x5D));
+        keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+    } else {
+        keys.push(KeySpec::act(10.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+        keys.push(KeySpec::mod_key(11.0, 5, 1.0, "Menu", 0x5D));
+        keys.push(KeySpec::act(12.0, 5, 1.0, "Ctrl", None, KeyboardAction::ToggleCtrl));
+        keys.push(KeySpec::icon_key(13.0, 5, 1.0, IconKind::ArrowLeft, 0x25));
+        keys.push(KeySpec::icon_key(14.0, 5, 1.0, IconKind::ArrowDown, 0x28));
+        keys.push(KeySpec::icon_key(15.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+    }
+}
+
+fn push_jis_fourth_row(keys: &mut Vec<KeySpec>, full: bool) {
+    let (left_w, shift_w, shift_label) = if full {
+        (2.25, 1.75, "Shift")
+    } else {
+        (1.75, 1.25, "")
+    };
+    keys.push(KeySpec::act(
+        0.0,
+        4,
+        left_w,
+        "Shift",
+        Some(IconKind::Shift),
+        KeyboardAction::ToggleShift,
+    ));
+    push_alpha_row(keys, left_w, 4, b"ZXCVBNM");
+    keys.push(KeySpec::sym(left_w + 7.0, 4, 1.0, ",", "<", 0xBC));
+    keys.push(KeySpec::sym(left_w + 8.0, 4, 1.0, ".", ">", 0xBE));
+    keys.push(KeySpec::sym(left_w + 9.0, 4, 1.0, "/", "?", 0xBF));
+    keys.push(KeySpec::sym(left_w + 10.0, 4, 1.0, "\\", "_", 0xE2));
+    keys.push(KeySpec::act(
+        left_w + 11.0,
+        4,
+        shift_w,
+        shift_label,
+        Some(IconKind::Shift),
+        KeyboardAction::ToggleShift,
+    ));
+    if !full {
+        keys.push(KeySpec::icon_key(14.0, 4, 1.0, IconKind::ArrowUp, 0x26));
+        keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
+    }
+}
+
+fn push_jis_fifth_row(keys: &mut Vec<KeySpec>, full: bool) {
+    keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+    if full {
+        keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
+        keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
+        keys.push(KeySpec::mod_key(3.75, 5, 1.25, "無変換", 0x1D));
+        keys.push(KeySpec::alpha(5.0, 5, 4.25, "Space", 0x20));
+        keys.push(KeySpec::mod_key(9.25, 5, 1.25, "変換", 0x1C));
+        keys.push(KeySpec::mod_key(10.5, 5, 1.25, "かな", 0xF2));
+        keys.push(KeySpec::act(11.75, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+        keys.push(KeySpec::mod_key(12.75, 5, 1.0, "Menu", 0x5D));
+        keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+    } else {
+        keys.push(KeySpec::act(1.25, 5, 1.0, "Win", None, KeyboardAction::ToggleWin));
+        keys.push(KeySpec::act(2.25, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+        keys.push(KeySpec::mod_key(3.25, 5, 1.25, "無変換", 0x1D));
+        keys.push(KeySpec::alpha(4.5, 5, 4.0, "Space", 0x20));
+        keys.push(KeySpec::mod_key(8.5, 5, 1.25, "変換", 0x1C));
+        keys.push(KeySpec::mod_key(9.75, 5, 1.25, "かな", 0xF2));
+        keys.push(KeySpec::act(11.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
+        keys.push(KeySpec::act(12.0, 5, 1.0, "Ctrl", None, KeyboardAction::ToggleCtrl));
+        keys.push(KeySpec::icon_key(13.0, 5, 1.0, IconKind::ArrowLeft, 0x25));
+        keys.push(KeySpec::icon_key(14.0, 5, 1.0, IconKind::ArrowDown, 0x28));
+        keys.push(KeySpec::icon_key(15.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+    }
+}
+
 fn build_compact_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
     let mut keys = Vec::with_capacity(88);
 
@@ -1668,95 +1762,24 @@ fn build_compact_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
     keys.push(KeySpec::mod_key(14.0, 0, 1.0, "Ins", 0x2D));
     keys.push(KeySpec::mod_key(15.0, 0, 1.0, "Del", 0x2E));
 
+    push_main_rows(
+        &mut keys,
+        layout,
+        [
+            Some(KeySpec::mod_key(15.0, 1, 1.0, "PgUp", 0x21)),
+            Some(KeySpec::mod_key(15.0, 2, 1.0, "PgDn", 0x22)),
+            Some(KeySpec::mod_key(15.0, 3, 1.0, "Home", 0x24)),
+        ],
+    );
+
     match layout {
         KeyboardLayout::Ansi => {
-            keys.push(KeySpec::sym(0.0, 1, 1.0, "`", "~", 0xC0));
-            push_number_keys(&mut keys, 1.0, 1, layout);
-            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "_", 0xBD));
-            keys.push(KeySpec::sym(12.0, 1, 1.0, "=", "+", 0xBB));
-            keys.push(KeySpec::icon_key(13.0, 1, 2.0, IconKind::Backspace, 0x08));
-            keys.push(KeySpec::mod_key(15.0, 1, 1.0, "PgUp", 0x21));
-
-            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
-            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
-            keys.push(KeySpec::sym(11.5, 2, 1.0, "[", "{", 0xDB));
-            keys.push(KeySpec::sym(12.5, 2, 1.0, "]", "}", 0xDD));
-            keys.push(KeySpec::sym(13.5, 2, 1.5, "\\", "|", 0xDC));
-            keys.push(KeySpec::mod_key(15.0, 2, 1.0, "PgDn", 0x22));
-
-            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "Caps", 0x14));
-            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
-            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", ":", 0xBA));
-            keys.push(KeySpec::sym(11.75, 3, 1.0, "'", "\"", 0xDE));
-            keys.push(KeySpec::icon_label_key(12.75, 3, 2.25, IconKind::CornerDownLeft, "Enter", 0x0D));
-            keys.push(KeySpec::mod_key(15.0, 3, 1.0, "Home", 0x24));
-
-            keys.push(KeySpec::act(0.0, 4, 2.25, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-            push_alpha_row(&mut keys, 2.25, 4, b"ZXCVBNM");
-            keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
-            keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
-            keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
-            keys.push(KeySpec::act(12.25, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-            keys.push(KeySpec::icon_key(14.0, 4, 1.0, IconKind::ArrowUp, 0x26));
-            keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
-
-            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
-            keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
-            keys.push(KeySpec::act(10.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::mod_key(11.0, 5, 1.0, "Menu", 0x5D));
-            keys.push(KeySpec::act(12.0, 5, 1.0, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::icon_key(13.0, 5, 1.0, IconKind::ArrowLeft, 0x25));
-            keys.push(KeySpec::icon_key(14.0, 5, 1.0, IconKind::ArrowDown, 0x28));
-            keys.push(KeySpec::icon_key(15.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+            push_ansi_fourth_row(&mut keys, false);
+            push_ansi_fifth_row(&mut keys, false);
         }
         KeyboardLayout::Jis => {
-            keys.push(KeySpec::mod_key(0.0, 1, 1.0, "半/全", 0xF3));
-            push_number_keys(&mut keys, 1.0, 1, layout);
-            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "=", 0xBD));
-            keys.push(KeySpec::sym(12.0, 1, 1.0, "^", "~", 0xDE));
-            keys.push(KeySpec::sym(13.0, 1, 1.0, "¥", "|", 0xDC));
-            keys.push(KeySpec::icon_key(14.0, 1, 1.0, IconKind::Backspace, 0x08));
-            keys.push(KeySpec::mod_key(15.0, 1, 1.0, "PgUp", 0x21));
-
-            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
-            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
-            keys.push(KeySpec::sym(11.5, 2, 1.0, "@", "`", 0xC0));
-            keys.push(KeySpec::sym(12.5, 2, 1.0, "[", "{", 0xDB));
-            // Single inverted-L JIS Enter spanning Row 2 (13.5..15.0) and Row 3 (13.75..15.0)
-            keys.push(KeySpec::jis_enter(13.5, 1.5, 13.75, 1.25));
-            keys.push(KeySpec::mod_key(15.0, 2, 1.0, "PgDn", 0x22));
-
-            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "英数", 0xF0));
-            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
-            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", "+", 0xBB));
-            keys.push(KeySpec::sym(11.75, 3, 1.0, ":", "*", 0xBA));
-            keys.push(KeySpec::sym(12.75, 3, 1.0, "]", "}", 0xDD));
-            keys.push(KeySpec::mod_key(15.0, 3, 1.0, "Home", 0x24));
-
-            keys.push(KeySpec::act(0.0, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-            push_alpha_row(&mut keys, 1.75, 4, b"ZXCVBNM");
-            keys.push(KeySpec::sym(8.75, 4, 1.0, ",", "<", 0xBC));
-            keys.push(KeySpec::sym(9.75, 4, 1.0, ".", ">", 0xBE));
-            keys.push(KeySpec::sym(10.75, 4, 1.0, "/", "?", 0xBF));
-            keys.push(KeySpec::sym(11.75, 4, 1.0, "\\", "_", 0xE2));
-            keys.push(KeySpec::act(12.75, 4, 1.25, "", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-            keys.push(KeySpec::icon_key(14.0, 4, 1.0, IconKind::ArrowUp, 0x26));
-            keys.push(KeySpec::mod_key(15.0, 4, 1.0, "End", 0x23));
-
-            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::act(1.25, 5, 1.0, "Win", None, KeyboardAction::ToggleWin));
-            keys.push(KeySpec::act(2.25, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::mod_key(3.25, 5, 1.25, "無変換", 0x1D));
-            keys.push(KeySpec::alpha(4.5, 5, 4.0, "Space", 0x20));
-            keys.push(KeySpec::mod_key(8.5, 5, 1.25, "変換", 0x1C));
-            keys.push(KeySpec::mod_key(9.75, 5, 1.25, "かな", 0xF2));
-            keys.push(KeySpec::act(11.0, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::act(12.0, 5, 1.0, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::icon_key(13.0, 5, 1.0, IconKind::ArrowLeft, 0x25));
-            keys.push(KeySpec::icon_key(14.0, 5, 1.0, IconKind::ArrowDown, 0x28));
-            keys.push(KeySpec::icon_key(15.0, 5, 1.0, IconKind::ArrowRight, 0x27));
+            push_jis_fourth_row(&mut keys, false);
+            push_jis_fifth_row(&mut keys, false);
         }
     }
 
@@ -1770,80 +1793,16 @@ fn build_full_size_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
     keys.push(KeySpec::mod_key(0.0, 0, 1.5, "Esc", 0x1B));
     push_f_keys(&mut keys, 2.0, 0, true);
 
+    push_main_rows(&mut keys, layout, [None, None, None]);
+
     match layout {
         KeyboardLayout::Ansi => {
-            keys.push(KeySpec::sym(0.0, 1, 1.0, "`", "~", 0xC0));
-            push_number_keys(&mut keys, 1.0, 1, layout);
-            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "_", 0xBD));
-            keys.push(KeySpec::sym(12.0, 1, 1.0, "=", "+", 0xBB));
-            keys.push(KeySpec::icon_key(13.0, 1, 2.0, IconKind::Backspace, 0x08));
-
-            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
-            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
-            keys.push(KeySpec::sym(11.5, 2, 1.0, "[", "{", 0xDB));
-            keys.push(KeySpec::sym(12.5, 2, 1.0, "]", "}", 0xDD));
-            keys.push(KeySpec::sym(13.5, 2, 1.5, "\\", "|", 0xDC));
-
-            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "Caps", 0x14));
-            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
-            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", ":", 0xBA));
-            keys.push(KeySpec::sym(11.75, 3, 1.0, "'", "\"", 0xDE));
-            keys.push(KeySpec::icon_label_key(12.75, 3, 2.25, IconKind::CornerDownLeft, "Enter", 0x0D));
-
-            keys.push(KeySpec::act(0.0, 4, 2.25, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-            push_alpha_row(&mut keys, 2.25, 4, b"ZXCVBNM");
-            keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
-            keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
-            keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
-            keys.push(KeySpec::act(12.25, 4, 2.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-
-            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
-            keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::alpha(3.75, 5, 6.25, "Space", 0x20));
-            keys.push(KeySpec::act(10.0, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::act(11.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
-            keys.push(KeySpec::mod_key(12.5, 5, 1.25, "Menu", 0x5D));
-            keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            push_ansi_fourth_row(&mut keys, true);
+            push_ansi_fifth_row(&mut keys, true);
         }
         KeyboardLayout::Jis => {
-            keys.push(KeySpec::mod_key(0.0, 1, 1.0, "半/全", 0xF3));
-            push_number_keys(&mut keys, 1.0, 1, layout);
-            keys.push(KeySpec::sym(11.0, 1, 1.0, "-", "=", 0xBD));
-            keys.push(KeySpec::sym(12.0, 1, 1.0, "^", "~", 0xDE));
-            keys.push(KeySpec::sym(13.0, 1, 1.0, "¥", "|", 0xDC));
-            keys.push(KeySpec::icon_key(14.0, 1, 1.0, IconKind::Backspace, 0x08));
-
-            keys.push(KeySpec::mod_key(0.0, 2, 1.5, "Tab", 0x09));
-            push_alpha_row(&mut keys, 1.5, 2, b"QWERTYUIOP");
-            keys.push(KeySpec::sym(11.5, 2, 1.0, "@", "`", 0xC0));
-            keys.push(KeySpec::sym(12.5, 2, 1.0, "[", "{", 0xDB));
-            keys.push(KeySpec::jis_enter(13.5, 1.5, 13.75, 1.25));
-
-            keys.push(KeySpec::mod_key(0.0, 3, 1.75, "英数", 0xF0));
-            push_alpha_row(&mut keys, 1.75, 3, b"ASDFGHJKL");
-            keys.push(KeySpec::sym(10.75, 3, 1.0, ";", "+", 0xBB));
-            keys.push(KeySpec::sym(11.75, 3, 1.0, ":", "*", 0xBA));
-            keys.push(KeySpec::sym(12.75, 3, 1.0, "]", "}", 0xDD));
-
-            keys.push(KeySpec::act(0.0, 4, 2.25, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-            push_alpha_row(&mut keys, 2.25, 4, b"ZXCVBNM");
-            keys.push(KeySpec::sym(9.25, 4, 1.0, ",", "<", 0xBC));
-            keys.push(KeySpec::sym(10.25, 4, 1.0, ".", ">", 0xBE));
-            keys.push(KeySpec::sym(11.25, 4, 1.0, "/", "?", 0xBF));
-            keys.push(KeySpec::sym(12.25, 4, 1.0, "\\", "_", 0xE2));
-            keys.push(KeySpec::act(13.25, 4, 1.75, "Shift", Some(IconKind::Shift), KeyboardAction::ToggleShift));
-
-            keys.push(KeySpec::act(0.0, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
-            keys.push(KeySpec::act(1.25, 5, 1.25, "Win", None, KeyboardAction::ToggleWin));
-            keys.push(KeySpec::act(2.5, 5, 1.25, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::mod_key(3.75, 5, 1.25, "無変換", 0x1D));
-            keys.push(KeySpec::alpha(5.0, 5, 4.25, "Space", 0x20));
-            keys.push(KeySpec::mod_key(9.25, 5, 1.25, "変換", 0x1C));
-            keys.push(KeySpec::mod_key(10.5, 5, 1.25, "かな", 0xF2));
-            keys.push(KeySpec::act(11.75, 5, 1.0, "Alt", None, KeyboardAction::ToggleAlt));
-            keys.push(KeySpec::mod_key(12.75, 5, 1.0, "Menu", 0x5D));
-            keys.push(KeySpec::act(13.75, 5, 1.25, "Ctrl", None, KeyboardAction::ToggleCtrl));
+            push_jis_fourth_row(&mut keys, true);
+            push_jis_fifth_row(&mut keys, true);
         }
     }
 
@@ -1892,7 +1851,6 @@ fn build_full_size_specs(layout: KeyboardLayout) -> (f32, Vec<KeySpec>) {
 
     (22.8, keys)
 }
-
 fn voice_button_appearance(status: &VoiceStatus) -> (String, ButtonStyle) {
     match status {
         VoiceStatus::Disabled => ("Voice: Off (Opt-in via Dashboard)".into(), ButtonStyle::Subtle),
@@ -1931,15 +1889,101 @@ fn modifier_style(ind: ModifierIndicator) -> ButtonStyle {
     }
 }
 
-pub fn build_keyboard_buttons(
+/// Parameters used to build either key surface. Only the fields relevant to the chosen
+/// `KeySurface` are read (the numpad ignores `mode`, `layout`, `mods`, `numpad_open` and
+/// `voice_status`).
+pub struct KeySurfaceParams<'a> {
+    pub mode: KeyboardMode,
+    pub layout: KeyboardLayout,
+    pub mods: ModifierIndicators,
+    pub move_locked: bool,
+    pub numpad_open: bool,
+    pub voice_status: &'a VoiceStatus,
+}
+
+impl<'a> KeySurfaceParams<'a> {
+    pub fn numpad(move_locked: bool, voice_status: &'a VoiceStatus) -> Self {
+        Self {
+            mode: KeyboardMode::Compact,
+            layout: KeyboardLayout::Ansi,
+            mods: ModifierIndicators::default(),
+            move_locked,
+            numpad_open: false,
+            voice_status,
+        }
+    }
+}
+
+/// Uniform grid used to place a key surface's keys. Keyboard and numpad both express their layout
+/// as `KeySpec`s and then share this one placement path.
+struct KeyGrid {
+    pad_x: f32,
+    unit_w: f32,
+    half_gap_x: f32,
+    start_y: f32,
+    row_step: f32,
+    row_h: f32,
+}
+
+impl KeyGrid {
+    fn place(
+        &self,
+        specs: Vec<KeySpec>,
+        mods: ModifierIndicators,
+        buttons: &mut Vec<UiButton<KeyboardAction>>,
+    ) {
+        for spec in specs {
+            let x0 = self.pad_x + spec.col_u * self.unit_w + self.half_gap_x;
+            let x1 = self.pad_x + (spec.col_u + spec.w_u) * self.unit_w - self.half_gap_x;
+            let y0 = self.start_y + spec.row as f32 * self.row_step;
+            let y1 =
+                y0 + self.row_h + (spec.h_rows.saturating_sub(1) as f32) * self.row_step;
+
+            let style = match spec.action {
+                KeyboardAction::ToggleShift => modifier_style(mods.shift),
+                KeyboardAction::ToggleCtrl => modifier_style(mods.ctrl),
+                KeyboardAction::ToggleAlt => modifier_style(mods.alt),
+                KeyboardAction::ToggleWin => modifier_style(mods.win),
+                KeyboardAction::VirtualKey(0x0D) => ButtonStyle::KeyPrimary,
+                _ if spec.is_alpha => ButtonStyle::KeyAlpha,
+                _ => ButtonStyle::KeyMod,
+            };
+
+            let display_label = if mods.shift != ModifierIndicator::Off {
+                spec.shift_label.unwrap_or(spec.label).to_owned()
+            } else {
+                spec.label.to_owned()
+            };
+
+            let extra_rect_uv = spec.l_stem.map(|(sc, sr, sw)| {
+                let sx0 = self.pad_x + sc * self.unit_w + self.half_gap_x;
+                let sx1 = self.pad_x + (sc + sw) * self.unit_w - self.half_gap_x;
+                let sy0 = self.start_y + sr as f32 * self.row_step;
+                let sy1 = sy0 + self.row_h;
+                [sx0, sy0, sx1, sy1]
+            });
+
+            buttons.push(UiButton {
+                rect_uv: [x0, y0, x1, y1],
+                extra_rect_uv,
+                label: display_label,
+                value_text: None,
+                icon: spec.icon,
+                style,
+                slider_value: None,
+                action: spec.action,
+            });
+        }
+    }
+}
+
+fn build_keyboard_header_buttons(
     mode: KeyboardMode,
-    layout: KeyboardLayout,
-    mods: ModifierIndicators,
     move_locked: bool,
     numpad_open: bool,
     voice_status: &VoiceStatus,
 ) -> Vec<UiButton<KeyboardAction>> {
-    let mut buttons = Vec::with_capacity(124);
+    let mut buttons = Vec::with_capacity(8);
 
     let is_compact = mode == KeyboardMode::Compact;
     let bar_y0 = 0.024;
@@ -2031,72 +2075,140 @@ pub fn build_keyboard_buttons(
         KeyboardAction::Close,
     ));
 
-    let (total_u, specs) = match mode {
-        KeyboardMode::Compact => build_compact_specs(layout),
-        KeyboardMode::FullSize => build_full_size_specs(layout),
-    };
-
-    let pad_x = 0.014;
-    let usable_w = 1.0 - pad_x * 2.0;
-    let unit_w = usable_w / total_u;
-    let half_gap_x = (unit_w * 0.055).min(0.0024);
-
-    let start_y = 0.178;
-    let row_step = 0.132;
-    let row_h = 0.120;
-
-    for spec in specs {
-        let x0 = pad_x + spec.col_u * unit_w + half_gap_x;
-        let x1 = pad_x + (spec.col_u + spec.w_u) * unit_w - half_gap_x;
-        let y0 = start_y + spec.row as f32 * row_step;
-        let y1 = y0 + row_h + (spec.h_rows.saturating_sub(1) as f32) * row_step;
-
-        let style = match spec.action {
-            KeyboardAction::ToggleShift => modifier_style(mods.shift),
-            KeyboardAction::ToggleCtrl => modifier_style(mods.ctrl),
-            KeyboardAction::ToggleAlt => modifier_style(mods.alt),
-            KeyboardAction::ToggleWin => modifier_style(mods.win),
-            KeyboardAction::VirtualKey(0x0D) => ButtonStyle::KeyPrimary,
-            _ if spec.is_alpha => ButtonStyle::KeyAlpha,
-            _ => ButtonStyle::KeyMod,
-        };
-
-        let display_label = if mods.shift != ModifierIndicator::Off {
-            if let Some(sl) = spec.shift_label {
-                sl.to_owned()
-            } else {
-                spec.label.to_owned()
-            }
-        } else {
-            spec.label.to_owned()
-        };
-
-        let extra_rect_uv = spec.l_stem.map(|(sc, sr, sw)| {
-            let sx0 = pad_x + sc * unit_w + half_gap_x;
-            let sx1 = pad_x + (sc + sw) * unit_w - half_gap_x;
-            let sy0 = start_y + sr as f32 * row_step;
-            let sy1 = sy0 + row_h;
-            [sx0, sy0, sx1, sy1]
-        });
-
-        buttons.push(UiButton {
-            rect_uv: [x0, y0, x1, y1],
-            extra_rect_uv,
-            label: display_label,
-            value_text: None,
-            icon: spec.icon,
-            style,
-            slider_value: None,
-            action: spec.action,
-        });
-    }
-
     buttons
 }
 
-/// Draws a single keyboard button (used by both full renders and O(1) incremental hover patches).
-pub fn draw_keyboard_button(
+fn build_numpad_header_buttons(move_locked: bool) -> Vec<UiButton<KeyboardAction>> {
+    vec![
+        UiButton::icon_btn(
+            [0.64, 0.028, 0.79, 0.132],
+            if move_locked {
+                IconKind::Lock
+            } else {
+                IconKind::Unlock
+            },
+            if move_locked {
+                ButtonStyle::Active
+            } else {
+                ButtonStyle::Normal
+            },
+            NumpadAction::ToggleMoveLock,
+        ),
+        UiButton::icon_btn(
+            [0.82, 0.028, 0.96, 0.132],
+            IconKind::Close,
+            ButtonStyle::Danger,
+            NumpadAction::Close,
+        ),
+    ]
+}
+
+fn build_numpad_specs() -> Vec<KeySpec> {
+    vec![
+        KeySpec::mod_key(0.0, 0, 1.0, "Num", 0x90),
+        KeySpec::mod_key(1.0, 0, 1.0, "/", 0x6F),
+        KeySpec::mod_key(2.0, 0, 1.0, "*", 0x6A),
+        KeySpec::mod_key(3.0, 0, 1.0, "-", 0x6D),
+        KeySpec::alpha(0.0, 1, 1.0, "7", 0x67),
+        KeySpec::alpha(1.0, 1, 1.0, "8", 0x68),
+        KeySpec::alpha(2.0, 1, 1.0, "9", 0x69),
+        KeySpec::tall(3.0, 1, 1.0, 2, "+", None, 0x6B),
+        KeySpec::alpha(0.0, 2, 1.0, "4", 0x64),
+        KeySpec::alpha(1.0, 2, 1.0, "5", 0x65),
+        KeySpec::alpha(2.0, 2, 1.0, "6", 0x66),
+        KeySpec::alpha(0.0, 3, 1.0, "1", 0x61),
+        KeySpec::alpha(1.0, 3, 1.0, "2", 0x62),
+        KeySpec::alpha(2.0, 3, 1.0, "3", 0x63),
+        KeySpec::tall(
+            3.0,
+            3,
+            1.0,
+            2,
+            "",
+            Some(IconKind::CornerDownLeft),
+            0x0D,
+        ),
+        KeySpec::alpha(0.0, 4, 2.0, "0", 0x60),
+        KeySpec::alpha(2.0, 4, 1.0, ".", 0x6E),
+    ]
+}
+
+/// Single key-surface button generation path shared by the keyboard and numpad.
+pub fn build_key_buttons(
+    surface: KeySurface,
+    params: &KeySurfaceParams,
+) -> Vec<UiButton<KeyboardAction>> {
+    let mut buttons = Vec::with_capacity(124);
+    let (specs, grid) = match surface {
+        KeySurface::Keyboard => {
+            buttons.extend(build_keyboard_header_buttons(
+                params.mode,
+                params.move_locked,
+                params.numpad_open,
+                params.voice_status,
+            ));
+            let (total_u, specs) = match params.mode {
+                KeyboardMode::Compact => build_compact_specs(params.layout),
+                KeyboardMode::FullSize => build_full_size_specs(params.layout),
+            };
+            let pad_x = 0.014;
+            let unit_w = (1.0 - pad_x * 2.0) / total_u;
+            let grid = KeyGrid {
+                pad_x,
+                unit_w,
+                half_gap_x: (unit_w * 0.055).min(0.0024),
+                start_y: 0.178,
+                row_step: 0.132,
+                row_h: 0.120,
+            };
+            (specs, grid)
+        }
+        KeySurface::Numpad => {
+            buttons.extend(build_numpad_header_buttons(params.move_locked));
+            let pad_x = 0.04;
+            let unit_w = (1.0 - pad_x * 2.0) / 4.0;
+            let grid = KeyGrid {
+                pad_x,
+                unit_w,
+                half_gap_x: 0.010,
+                start_y: 0.175,
+                row_step: 0.160,
+                row_h: 0.144,
+            };
+            (build_numpad_specs(), grid)
+        }
+    };
+    grid.place(specs, params.mods, &mut buttons);
+    buttons
+}
+
+pub fn build_keyboard_buttons(
+    mode: KeyboardMode,
+    layout: KeyboardLayout,
+    mods: ModifierIndicators,
+    move_locked: bool,
+    numpad_open: bool,
+    voice_status: &VoiceStatus,
+) -> Vec<UiButton<KeyboardAction>> {
+    build_key_buttons(
+        KeySurface::Keyboard,
+        &KeySurfaceParams {
+            mode,
+            layout,
+            mods,
+            move_locked,
+            numpad_open,
+            voice_status,
+        },
+    )
+}
+
+/// Draws a single key button (keyboard or numpad), used by both full renders and O(1) incremental
+/// hover patches. The two surfaces share the background/border/hover chrome and differ only in
+/// corner radius and icon/label typography.
+pub fn draw_key_button(
     canvas: &mut UiCanvas,
+    surface: KeySurface,
     btn: &UiButton<KeyboardAction>,
     hovered: bool,
 ) {
@@ -2113,7 +2225,9 @@ pub fn draw_keyboard_button(
         1.5
     };
 
-    if let Some(extra) = btn.extra_rect_uv {
+    if surface == KeySurface::Keyboard
+        && let Some(extra) = btn.extra_rect_uv
+    {
         let bx = extra[0] * w;
         let by = extra[1] * h;
         let bbw = (extra[2] - extra[0]) * w;
@@ -2132,9 +2246,44 @@ pub fn draw_keyboard_button(
         return;
     }
 
-    canvas.fill_rounded_rect(x, y, bw, bh, 8.0, bg);
+    let radius = match surface {
+        KeySurface::Keyboard => 8.0,
+        KeySurface::Numpad => 9.0,
+    };
+    canvas.fill_rounded_rect(x, y, bw, bh, radius, bg);
     if let Some(b) = border {
-        canvas.stroke_rounded_rect(x, y, bw, bh, 8.0, border_w, b);
+        canvas.stroke_rounded_rect(x, y, bw, bh, radius, border_w, b);
+    }
+
+    if surface == KeySurface::Numpad {
+        if let Some(icon) = btn.icon {
+            let sz = if icon == IconKind::CornerDownLeft {
+                21.0
+            } else {
+                17.5
+            };
+            canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, sz, fg);
+        } else {
+            let (fs, weight) = if btn.label.len() > 2 {
+                (14.5, FontWeight::Medium)
+            } else if btn.style == ButtonStyle::KeyAlpha {
+                (21.5, FontWeight::Medium)
+            } else {
+                (19.0, FontWeight::Medium)
+            };
+            canvas.draw_text_in_rect(
+                &btn.label,
+                x + 2.0,
+                y,
+                (bw - 4.0).max(8.0),
+                bh,
+                fs,
+                weight,
+                fg,
+                true,
+            );
+        }
+        return;
     }
 
     let is_top_bar_voice = matches!(btn.action, KeyboardAction::ToggleVoice);
@@ -2220,28 +2369,93 @@ pub fn draw_keyboard_button(
     }
 }
 
+pub fn draw_keyboard_button(
+    canvas: &mut UiCanvas,
+    btn: &UiButton<KeyboardAction>,
+    hovered: bool,
+) {
+    draw_key_button(canvas, KeySurface::Keyboard, btn, hovered);
+}
+
+pub fn draw_numpad_button(canvas: &mut UiCanvas, btn: &UiButton<NumpadAction>, hovered: bool) {
+    draw_key_button(canvas, KeySurface::Numpad, btn, hovered);
+}
+
+/// Single key-surface renderer shared by the keyboard and numpad. The panel chrome differs per
+/// surface; the button loop is shared.
+pub fn render_key_surface(
+    surface: KeySurface,
+    mode: KeyboardMode,
+    buttons: &[UiButton<KeyboardAction>],
+    hovered_idx: [Option<usize>; 2],
+) -> Vec<u8> {
+    let tex = key_surface_tex_size(surface, mode);
+    let mut canvas = UiCanvas::new(tex.x, tex.y);
+    let w = tex.x as f32;
+    let h = tex.y as f32;
+
+    match surface {
+        KeySurface::Keyboard => {
+            canvas.fill_rounded_rect(5.0, 4.0, w - 10.0, 0.140 * h, 14.0, Rgba::PANEL_BG);
+            canvas.stroke_rounded_rect(
+                5.0,
+                4.0,
+                w - 10.0,
+                0.140 * h,
+                14.0,
+                1.3,
+                Rgba::PANEL_BORDER,
+            );
+
+            let deck_y = 0.158 * h;
+            canvas.fill_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, Rgba::PANEL_BG);
+            canvas.stroke_rounded_rect(
+                5.0,
+                deck_y,
+                w - 10.0,
+                h - deck_y - 4.0,
+                16.0,
+                1.3,
+                Rgba::PANEL_BORDER,
+            );
+        }
+        KeySurface::Numpad => {
+            canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, Rgba::PANEL_BG);
+            canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, 1.3, Rgba::PANEL_BORDER);
+            canvas.draw_icon(IconKind::Numpad, 26.0, 0.080 * h, 18.0, Rgba::ACCENT);
+            canvas.draw_text_in_rect(
+                "NUMPAD",
+                44.0,
+                0.028 * h,
+                140.0,
+                0.104 * h,
+                15.5,
+                FontWeight::SemiBold,
+                Rgba::TEXT_PRIMARY,
+                false,
+            );
+            canvas.draw_line(14.0, 0.152 * h, w - 14.0, 0.152 * h, 1.0, Rgba::PANEL_BORDER);
+        }
+    }
+
+    for (idx, btn) in buttons.iter().enumerate() {
+        draw_key_button(
+            &mut canvas,
+            surface,
+            btn,
+            hovered_idx.contains(&Some(idx)),
+        );
+    }
+
+    canvas.pixels
+}
+
 pub fn render_keyboard(
     mode: KeyboardMode,
     buttons: &[UiButton<KeyboardAction>],
     hovered_idx: [Option<usize>; 2],
 ) -> Vec<u8> {
-    let tex = keyboard_tex_size(mode);
-    let mut canvas = UiCanvas::new(tex.x, tex.y);
-    let w = tex.x as f32;
-    let h = tex.y as f32;
-
-    canvas.fill_rounded_rect(5.0, 4.0, w - 10.0, 0.140 * h, 14.0, Rgba::PANEL_BG);
-    canvas.stroke_rounded_rect(5.0, 4.0, w - 10.0, 0.140 * h, 14.0, 1.3, Rgba::PANEL_BORDER);
-
-    let deck_y = 0.158 * h;
-    canvas.fill_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, Rgba::PANEL_BG);
-    canvas.stroke_rounded_rect(5.0, deck_y, w - 10.0, h - deck_y - 4.0, 16.0, 1.3, Rgba::PANEL_BORDER);
-
-    for (idx, btn) in buttons.iter().enumerate() {
-        draw_keyboard_button(&mut canvas, btn, hovered_idx.contains(&Some(idx)));
-    }
-
-    canvas.pixels
+    render_key_surface(KeySurface::Keyboard, mode, buttons, hovered_idx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2249,145 +2463,14 @@ pub fn render_keyboard(
 // ---------------------------------------------------------------------------
 
 pub fn build_numpad_buttons(move_locked: bool) -> Vec<UiButton<NumpadAction>> {
-    let mut buttons = Vec::with_capacity(20);
-
-    buttons.push(UiButton::icon_btn(
-        [0.64, 0.028, 0.79, 0.132],
-        if move_locked {
-            IconKind::Lock
-        } else {
-            IconKind::Unlock
-        },
-        if move_locked {
-            ButtonStyle::Active
-        } else {
-            ButtonStyle::Normal
-        },
-        NumpadAction::ToggleMoveLock,
-    ));
-    buttons.push(UiButton::icon_btn(
-        [0.82, 0.028, 0.96, 0.132],
-        IconKind::Close,
-        ButtonStyle::Danger,
-        NumpadAction::Close,
-    ));
-
-    let pad_x = 0.04;
-    let unit_w = (1.0 - pad_x * 2.0) / 4.0;
-    let half_gap_x = 0.010;
-    let start_y = 0.175;
-    let row_step = 0.160;
-    let row_h = 0.144;
-
-    let specs: [(f32, usize, f32, usize, &str, Option<IconKind>, u16, ButtonStyle); 17] = [
-        (0.0, 0, 1.0, 1, "Num", None, 0x90, ButtonStyle::KeyMod),
-        (1.0, 0, 1.0, 1, "/", None, 0x6F, ButtonStyle::KeyMod),
-        (2.0, 0, 1.0, 1, "*", None, 0x6A, ButtonStyle::KeyMod),
-        (3.0, 0, 1.0, 1, "-", None, 0x6D, ButtonStyle::KeyMod),
-        (0.0, 1, 1.0, 1, "7", None, 0x67, ButtonStyle::KeyAlpha),
-        (1.0, 1, 1.0, 1, "8", None, 0x68, ButtonStyle::KeyAlpha),
-        (2.0, 1, 1.0, 1, "9", None, 0x69, ButtonStyle::KeyAlpha),
-        (3.0, 1, 1.0, 2, "+", None, 0x6B, ButtonStyle::KeyMod),
-        (0.0, 2, 1.0, 1, "4", None, 0x64, ButtonStyle::KeyAlpha),
-        (1.0, 2, 1.0, 1, "5", None, 0x65, ButtonStyle::KeyAlpha),
-        (2.0, 2, 1.0, 1, "6", None, 0x66, ButtonStyle::KeyAlpha),
-        (0.0, 3, 1.0, 1, "1", None, 0x61, ButtonStyle::KeyAlpha),
-        (1.0, 3, 1.0, 1, "2", None, 0x62, ButtonStyle::KeyAlpha),
-        (2.0, 3, 1.0, 1, "3", None, 0x63, ButtonStyle::KeyAlpha),
-        (3.0, 3, 1.0, 2, "", Some(IconKind::CornerDownLeft), 0x0D, ButtonStyle::KeyPrimary),
-        (0.0, 4, 2.0, 1, "0", None, 0x60, ButtonStyle::KeyAlpha),
-        (2.0, 4, 1.0, 1, ".", None, 0x6E, ButtonStyle::KeyAlpha),
-    ];
-
-    for (col, row, w_u, h_rows, label, icon, vk, style) in specs {
-        let x0 = pad_x + col * unit_w + half_gap_x;
-        let x1 = pad_x + (col + w_u) * unit_w - half_gap_x;
-        let y0 = start_y + row as f32 * row_step;
-        let y1 = y0 + row_h + (h_rows.saturating_sub(1) as f32) * row_step;
-        buttons.push(UiButton {
-            rect_uv: [x0, y0, x1, y1],
-            extra_rect_uv: None,
-            label: label.into(),
-            value_text: None,
-            icon,
-            style,
-            slider_value: None,
-            action: NumpadAction::VirtualKey(vk),
-        });
-    }
-
-    buttons
-}
-
-pub fn draw_numpad_button(canvas: &mut UiCanvas, btn: &UiButton<NumpadAction>, hovered: bool) {
-    let w = canvas.width as f32;
-    let h = canvas.height as f32;
-    let x = btn.rect_uv[0] * w;
-    let y = btn.rect_uv[1] * h;
-    let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
-    let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
-    let (bg, border, fg) = button_colors(btn.style, hovered);
-    let border_w = if !hovered && matches!(btn.style, ButtonStyle::KeyAlpha | ButtonStyle::KeyMod) {
-        1.0
-    } else {
-        1.5
-    };
-
-    canvas.fill_rounded_rect(x, y, bw, bh, 9.0, bg);
-    if let Some(b) = border {
-        canvas.stroke_rounded_rect(x, y, bw, bh, 9.0, border_w, b);
-    }
-    if let Some(icon) = btn.icon {
-        let sz = if icon == IconKind::CornerDownLeft { 21.0 } else { 17.5 };
-        canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, sz, fg);
-    } else {
-        let (fs, weight) = if btn.label.len() > 2 {
-            (14.5, FontWeight::Medium)
-        } else if btn.style == ButtonStyle::KeyAlpha {
-            (21.5, FontWeight::Medium)
-        } else {
-            (19.0, FontWeight::Medium)
-        };
-        canvas.draw_text_in_rect(
-            &btn.label,
-            x + 2.0,
-            y,
-            (bw - 4.0).max(8.0),
-            bh,
-            fs,
-            weight,
-            fg,
-            true,
-        );
-    }
+    build_key_buttons(
+        KeySurface::Numpad,
+        &KeySurfaceParams::numpad(move_locked, &VoiceStatus::Disabled),
+    )
 }
 
 pub fn render_numpad(buttons: &[UiButton<NumpadAction>], hovered_idx: [Option<usize>; 2]) -> Vec<u8> {
-    let mut canvas = UiCanvas::new(NUMPAD_TEX_W, NUMPAD_TEX_H);
-    let w = NUMPAD_TEX_W as f32;
-    let h = NUMPAD_TEX_H as f32;
-
-    canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, Rgba::PANEL_BG);
-    canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, 1.3, Rgba::PANEL_BORDER);
-    canvas.draw_icon(IconKind::Numpad, 26.0, 0.080 * h, 18.0, Rgba::ACCENT);
-    canvas.draw_text_in_rect(
-        "NUMPAD",
-        44.0,
-        0.028 * h,
-        140.0,
-        0.104 * h,
-        15.5,
-        FontWeight::SemiBold,
-        Rgba::TEXT_PRIMARY,
-        false,
-    );
-    canvas.draw_line(14.0, 0.152 * h, w - 14.0, 0.152 * h, 1.0, Rgba::PANEL_BORDER);
-
-    for (idx, btn) in buttons.iter().enumerate() {
-        draw_numpad_button(&mut canvas, btn, hovered_idx.contains(&Some(idx)));
-    }
-
-    canvas.pixels
+    render_key_surface(KeySurface::Numpad, KeyboardMode::Compact, buttons, hovered_idx)
 }
 
 // ---------------------------------------------------------------------------
@@ -2501,11 +2584,7 @@ pub fn render_metrics_panel(
         let bw = (btn.rect_uv[2] - btn.rect_uv[0]) * w;
         let bh = (btn.rect_uv[3] - btn.rect_uv[1]) * h;
         let hovered = hovered_idx.contains(&Some(idx));
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-        canvas.fill_rounded_rect(x, y, bw, bh, 10.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 10.0, 1.5, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 10.0, 1.5, btn.style, hovered);
         if let Some(icon) = btn.icon {
             if btn.label.is_empty() {
                 canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 18.0, fg);
@@ -3269,10 +3348,7 @@ pub fn render_global_settings(
         let hovered = hovered_idx.contains(&Some(idx));
 
         if btn.style == ButtonStyle::Slider {
-            canvas.fill_rounded_rect(x, y, bw, bh, 12.0, Rgba::CARD_BG);
-            if hovered {
-                canvas.stroke_rounded_rect(x, y, bw, bh, 12.0, 1.4, Rgba::HOVER_RIM);
-            }
+            paint_slider_card(&mut canvas, [x, y, bw, bh], 12.0, hovered);
             let top_h = bh * 0.48;
             canvas.draw_text_in_rect(&btn.label, x + 14.0, y + 2.0, 175.0, top_h, 16.0, FontWeight::Medium, Rgba::TEXT_PRIMARY, false);
             if let Some(val) = &btn.value_text {
@@ -3290,11 +3366,7 @@ pub fn render_global_settings(
             continue;
         }
 
-        let (bg, border, fg) = button_colors(btn.style, hovered);
-        canvas.fill_rounded_rect(x, y, bw, bh, 10.0, bg);
-        if let Some(b) = border {
-            canvas.stroke_rounded_rect(x, y, bw, bh, 10.0, 1.5, b);
-        }
+        let fg = paint_button_chrome(&mut canvas, [x, y, bw, bh], 10.0, 1.5, btn.style, hovered);
         if let Some(icon) = btn.icon {
             if btn.label.is_empty() {
                 canvas.draw_icon(icon, x + bw * 0.5, y + bh * 0.5, 18.0, fg);
@@ -3341,24 +3413,63 @@ pub fn render_global_settings(
 // 9. Optical Slate Toast Notification
 // ---------------------------------------------------------------------------
 
-pub fn render_notification(notif: &HostNotification) -> Vec<u8> {
-    let mut canvas = UiCanvas::new(NOTIF_TEX_W, NOTIF_TEX_H);
+fn draw_notification(canvas: &mut UiCanvas, notif: &HostNotification, top: f32) {
     let w = NOTIF_TEX_W as f32;
     let h = NOTIF_TEX_H as f32;
 
-    canvas.fill_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, Rgba::PANEL_BG);
-    canvas.stroke_rounded_rect(3.0, 3.0, w - 6.0, h - 6.0, 18.0, 1.3, Rgba::PANEL_BORDER);
-    canvas.fill_rounded_rect(14.0, 18.0, 4.0, h - 36.0, 2.0, Rgba::ACCENT);
+    canvas.fill_rounded_rect(3.0, top + 3.0, w - 6.0, h - 6.0, 18.0, Rgba::PANEL_BG);
+    canvas.stroke_rounded_rect(
+        3.0,
+        top + 3.0,
+        w - 6.0,
+        h - 6.0,
+        18.0,
+        1.3,
+        Rgba::PANEL_BORDER,
+    );
+    canvas.fill_rounded_rect(14.0, top + 18.0, 4.0, h - 36.0, 2.0, Rgba::ACCENT);
 
     let header = if notif.app_name.is_empty() {
         notif.title.clone()
     } else {
         format!("{} — {}", notif.app_name, notif.title)
     };
-    canvas.draw_text_weighted(&header, 28.0, 20.0, w - 44.0, 19.0, FontWeight::SemiBold, Rgba::TEXT_PRIMARY, false);
-    canvas.draw_text_weighted(&notif.body, 28.0, 54.0, w - 44.0, 16.5, FontWeight::Regular, Rgba::TEXT_MUTED, false);
+    canvas.draw_text_weighted(
+        &header,
+        28.0,
+        top + 20.0,
+        w - 44.0,
+        19.0,
+        FontWeight::SemiBold,
+        Rgba::TEXT_PRIMARY,
+        false,
+    );
+    canvas.draw_text_weighted(
+        &notif.body,
+        28.0,
+        top + 54.0,
+        w - 44.0,
+        16.5,
+        FontWeight::Regular,
+        Rgba::TEXT_MUTED,
+        false,
+    );
+}
 
+pub fn render_notification(notif: &HostNotification) -> Vec<u8> {
+    let mut canvas = UiCanvas::new(NOTIF_TEX_W, NOTIF_TEX_H);
+    draw_notification(&mut canvas, notif, 0.0);
     canvas.pixels
+}
+
+/// Renders the whole queued notification stack in arrival order (oldest first, top to bottom).
+pub fn render_notifications(notifs: &[HostNotification]) -> (Vec<u8>, UVec2) {
+    let height = NOTIF_TEX_H * notifs.len().max(1) as u32;
+    let mut canvas = UiCanvas::new(NOTIF_TEX_W, height);
+    for (index, notif) in notifs.iter().enumerate() {
+        draw_notification(&mut canvas, notif, (index as u32 * NOTIF_TEX_H) as f32);
+    }
+    (canvas.pixels, UVec2::new(NOTIF_TEX_W, height))
 }
 
 #[cfg(test)]
@@ -3370,10 +3481,8 @@ mod tests {
     fn rail_inspector_and_watch_buttons_hit_test_cleanly_without_overlap() {
         let panel = OverlayPanelConfig {
             id: OverlayId(1),
-            source_id: CaptureSourceId::Monitor {
-                index: 0,
-                device_name: r"\\.\DISPLAY1".into(),
-            },
+            source_id: CaptureSourceId(0),
+            source_title: "Display 1".into(),
             anchor: OverlayAnchor::World,
             local_pose: Pose::IDENTITY,
             width_meters: 1.4,
@@ -3514,5 +3623,64 @@ mod tests {
             render_numpad(&np_btns, [Some(5), Some(9)]).len(),
             (NUMPAD_TEX_W * NUMPAD_TEX_H * 4) as usize
         );
+    }
+
+    #[test]
+    fn unified_key_surface_builder_and_renderer_match_the_surface_wrappers() {
+        let mods = ModifierIndicators::default();
+        for mode in [KeyboardMode::Compact, KeyboardMode::FullSize] {
+            for layout in [KeyboardLayout::Ansi, KeyboardLayout::Jis] {
+                let keyboard = build_keyboard_buttons(
+                    mode,
+                    layout,
+                    mods,
+                    false,
+                    false,
+                    &VoiceStatus::Disabled,
+                );
+                let unified = build_key_buttons(
+                    KeySurface::Keyboard,
+                    &KeySurfaceParams {
+                        mode,
+                        layout,
+                        mods,
+                        move_locked: false,
+                        numpad_open: false,
+                        voice_status: &VoiceStatus::Disabled,
+                    },
+                );
+                assert_eq!(keyboard.len(), unified.len());
+                assert!(
+                    keyboard
+                        .iter()
+                        .zip(&unified)
+                        .all(|(a, b)| a.rect_uv == b.rect_uv && a.action == b.action)
+                );
+                assert_eq!(
+                    render_keyboard(mode, &keyboard, [Some(1), None]),
+                    render_key_surface(KeySurface::Keyboard, mode, &unified, [Some(1), None])
+                );
+            }
+        }
+
+        for move_locked in [false, true] {
+            let numpad = build_numpad_buttons(move_locked);
+            let unified = build_key_buttons(
+                KeySurface::Numpad,
+                &KeySurfaceParams::numpad(move_locked, &VoiceStatus::Disabled),
+            );
+            assert_eq!(numpad.len(), unified.len());
+            assert!(
+                numpad
+                    .iter()
+                    .zip(&unified)
+                    .all(|(a, b)| a.rect_uv == b.rect_uv && a.action == b.action)
+            );
+            assert_eq!(key_surface_tex_size(KeySurface::Numpad, KeyboardMode::FullSize), UVec2::new(NUMPAD_TEX_W, NUMPAD_TEX_H));
+            assert_eq!(
+                render_numpad(&numpad, [Some(2), None]),
+                render_key_surface(KeySurface::Numpad, KeyboardMode::FullSize, &unified, [Some(2), None])
+            );
+        }
     }
 }

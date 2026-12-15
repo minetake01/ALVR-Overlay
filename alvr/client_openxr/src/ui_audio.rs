@@ -21,7 +21,7 @@ impl UiAudioHandle {
 pub struct UiAudioPlayer {
     mixer: Arc<Mutex<UiSoundMixer>>,
     #[cfg(target_os = "android")]
-    stream: Option<ndk::audio::AudioStream>,
+    stream: Option<alvr_client_core::AaudioOutput>,
 }
 
 impl UiAudioPlayer {
@@ -45,67 +45,44 @@ impl UiAudioPlayer {
     }
 
     #[cfg(target_os = "android")]
-    fn open_android_stream(mixer: &Arc<Mutex<UiSoundMixer>>) -> Option<ndk::audio::AudioStream> {
+    fn open_android_stream(mixer: &Arc<Mutex<UiSoundMixer>>) -> Option<alvr_client_core::AaudioOutput> {
         use alvr_common::{info, warn};
-        use ndk::audio::{
-            AudioCallbackResult, AudioDirection, AudioFormat, AudioPerformanceMode,
-            AudioSharingMode, AudioStreamBuilder,
-        };
-        use std::slice;
 
-        let builder = match AudioStreamBuilder::new() {
-            Ok(b) => b,
-            Err(e) => {
-                warn!("Overlay UI audio disabled (AudioStreamBuilder failed: {e})");
-                return None;
-            }
-        };
-
-        let stream = match builder
-            .direction(AudioDirection::Output)
-            .channel_count(2)
-            .sample_rate(48_000)
-            .format(AudioFormat::PCM_Float)
-            .performance_mode(AudioPerformanceMode::LowLatency)
-            .sharing_mode(AudioSharingMode::Shared)
-            .data_callback({
+        let output = match alvr_client_core::AaudioOutput::open(
+            2,
+            48_000,
+            None,
+            false,
+            {
                 let mixer = Arc::clone(mixer);
-                Box::new(move |_, data_ptr, frames_count| {
-                    let out = unsafe {
-                        slice::from_raw_parts_mut(
-                            data_ptr as *mut f32,
-                            frames_count.max(0) as usize * 2,
-                        )
-                    };
+                move |out| {
                     if let Some(mut guard) = mixer.try_lock() {
                         guard.mix_stereo_f32(out);
                     } else {
                         out.fill(0.0);
                     }
-                    AudioCallbackResult::Continue
-                })
-            })
-            .open_stream()
-        {
-            Ok(s) => s,
+                }
+            },
+        ) {
+            Ok(output) => output,
             Err(e) => {
-                warn!("Overlay UI audio disabled (AAudio open_stream failed: {e})");
+                warn!("Overlay UI audio disabled (AAudio open failed: {e})");
                 return None;
             }
         };
 
-        let actual_sr = stream.sample_rate().max(8_000) as u32;
+        let actual_sr = output.sample_rate();
         if actual_sr != 48_000 {
             *mixer.lock() = UiSoundMixer::new(actual_sr);
         }
 
-        if let Err(e) = stream.request_start() {
+        if let Err(e) = output.request_start() {
             warn!("Overlay UI audio disabled (AAudio request_start failed: {e})");
             return None;
         }
 
         info!("Overlay UI audio stream started ({actual_sr} Hz, stereo f32)");
-        Some(stream)
+        Some(output)
     }
 }
 

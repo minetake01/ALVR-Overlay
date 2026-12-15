@@ -265,10 +265,9 @@ pub extern "C" fn alvr_pause() {
 /// Returns true if there was a new event
 #[unsafe(no_mangle)]
 pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
-    if let Some(context) = &*CLIENT_CORE_CONTEXT.lock()
-        && let Some(event) = context.poll_event()
-    {
-        let event = match event {
+    if let Some(context) = &*CLIENT_CORE_CONTEXT.lock() {
+        while let Some(event) = context.poll_event() {
+            let event = match event {
             ClientCoreEvent::UpdateHudMessage(message) => {
                 *HUD_MESSAGE.lock() = message;
 
@@ -317,17 +316,19 @@ pub extern "C" fn alvr_poll_event(out_event: *mut AlvrEvent) -> bool {
                     },
                 }
             }
-            ClientCoreEvent::RealTimeConfig(_) | ClientCoreEvent::Overlay(_) => {
-                AlvrEvent::RealTimeConfig {}
-            }
-        };
+                ClientCoreEvent::RealTimeConfig(_) => AlvrEvent::RealTimeConfig {},
+                // The C API has no overlay/telemetry event type and no external consumer relies
+                // on these events. Drop them instead of misreporting them as RealTimeConfig.
+                ClientCoreEvent::Overlay(_) | ClientCoreEvent::StreamMetrics(_) => continue,
+            };
 
-        unsafe { *out_event = event };
+            unsafe { *out_event = event };
 
-        true
-    } else {
-        false
+            return true;
+        }
     }
+
+    false
 }
 
 // Returns the length of the message. message_buffer can be null.

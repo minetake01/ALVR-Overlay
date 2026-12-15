@@ -1,4 +1,5 @@
 #include "VideoEncoderNVENC.h"
+#include "NvEncoderVui.h"
 #include "NvCodecUtils.h"
 
 #include "alvr_server/Logger.h"
@@ -269,21 +270,10 @@ void VideoEncoderNVENC::FillEncodeConfig(
             config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == ALVR_CBR;
         }
 
-        config.h264VUIParameters.videoSignalTypePresentFlag = 1;
-        config.h264VUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-        config.h264VUIParameters.videoFullRangeFlag = 1;
-        config.h264VUIParameters.colourDescriptionPresentFlag = 1;
-        if (Settings_Instance()->m_enableHdr) {
-            config.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-            config.h264VUIParameters.transferCharacteristics
-                = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
-            config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-        } else {
-            config.h264VUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-            config.h264VUIParameters.transferCharacteristics
-                = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
-            config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-        }
+        fill_nvenc_vui_color(
+            config.h264VUIParameters,
+            Settings_Instance()->m_enableHdr
+        );
     } break;
     case ALVR_CODEC_HEVC: {
         auto& config = encodeConfig.encodeCodecConfig.hevcConfig;
@@ -308,21 +298,10 @@ void VideoEncoderNVENC::FillEncodeConfig(
             config.enableFillerDataInsertion = Settings_Instance()->m_rateControlMode == ALVR_CBR;
         }
 
-        config.hevcVUIParameters.videoSignalTypePresentFlag = 1;
-        config.hevcVUIParameters.videoFormat = NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-        config.hevcVUIParameters.videoFullRangeFlag = 1;
-        config.hevcVUIParameters.colourDescriptionPresentFlag = 1;
-        if (Settings_Instance()->m_enableHdr) {
-            config.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-            config.hevcVUIParameters.transferCharacteristics
-                = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
-            config.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
-        } else {
-            config.hevcVUIParameters.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
-            config.hevcVUIParameters.transferCharacteristics
-                = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SRGB;
-            config.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
-        }
+        fill_nvenc_vui_color(
+            config.hevcVUIParameters,
+            Settings_Instance()->m_enableHdr
+        );
     } break;
     case ALVR_CODEC_AV1: {
         auto& config = encodeConfig.encodeCodecConfig.av1Config;

@@ -1,14 +1,14 @@
 use crate::{
-    traits::CaptureBackend,
-    win32::capture_wgc::{ActiveWgcWindowTile, enumerate_capturable_windows, window_desktop_rect},
+    traits::{CaptureBackend, CaptureSourceKey, NativeFrame, PlatformCaptureSource},
+    win32::capture_wgc::{ActiveWgcWindowTile, enumerate_capturable_windows},
 };
 use alvr_common::{
     anyhow::{Context, Result, anyhow, bail},
     glam::UVec2,
     info, warn,
 };
-use alvr_overlay_protocol::{AtlasLayout, AtlasRect, CaptureSourceId, CaptureSourceInfo};
-use std::{collections::HashMap, ffi::c_void};
+use alvr_overlay_protocol::{AtlasLayout, AtlasRect, CaptureSourceId};
+use std::collections::HashMap;
 use windows::{
     Win32::{
         Foundation::{HMODULE, RECT},
@@ -163,7 +163,7 @@ float4 ps_main(VSOut i) : SV_Target {
 
 #[derive(Clone)]
 struct MonitorDescriptor {
-    source_id: CaptureSourceId,
+    key: CaptureSourceKey,
     title: String,
     adapter_index: u32,
     output_index: u32,
@@ -255,7 +255,7 @@ pub struct DxgiCaptureBackend {
     monitors: Vec<MonitorDescriptor>,
     active_tiles: Vec<ActiveMonitorTile>,
     active_wgc_tiles: Vec<ActiveWgcWindowTile>,
-    source_rects: HashMap<CaptureSourceId, (i32, i32, u32, u32)>,
+    source_rects: HashMap<CaptureSourceKey, (i32, i32, u32, u32)>,
     force_composite_once: bool,
 }
 
@@ -327,8 +327,7 @@ impl DxgiCaptureBackend {
                     let width = (rect.right - rect.left).max(0) as u32;
                     let height = (rect.bottom - rect.top).max(0) as u32;
                     let is_primary = rect.left == 0 && rect.top == 0;
-                    let source_id = CaptureSourceId::Monitor {
-                        index: global_monitor_idx,
+                    let key = CaptureSourceKey::Monitor {
                         device_name: device_name.clone(),
                     };
 
@@ -339,9 +338,9 @@ impl DxgiCaptureBackend {
                     };
 
                     self.source_rects
-                        .insert(source_id.clone(), (rect.left, rect.top, width, height));
+                        .insert(key.clone(), (rect.left, rect.top, width, height));
                     self.monitors.push(MonitorDescriptor {
-                        source_id,
+                        key,
                         title,
                         adapter_index: adapter_idx,
                         output_index: output_idx,
@@ -609,17 +608,24 @@ impl DxgiCaptureBackend {
 }
 
 impl CaptureBackend for DxgiCaptureBackend {
-    fn enumerate_sources(&mut self) -> Result<Vec<CaptureSourceInfo>> {
+    fn enumerate_sources(&mut self) -> Result<Vec<PlatformCaptureSource>> {
         self.refresh_monitors()?;
-        let mut sources: Vec<CaptureSourceInfo> = self
+        let mut sources: Vec<PlatformCaptureSource> = self
             .monitors
             .iter()
-            .map(|m| CaptureSourceInfo {
-                id: m.source_id.clone(),
+            .map(|m| PlatformCaptureSource {
+                key: m.key.clone(),
+                stable_key: match &m.key {
+                    CaptureSourceKey::Monitor { device_name } => {
+                        format!("monitor\0{device_name}")
+                    }
+                    CaptureSourceKey::Window { .. } => {
+                        unreachable!("monitor descriptors only describe monitors")
+                    }
+                },
                 title: m.title.clone(),
                 resolution: m.resolution(),
                 is_primary: m.is_primary,
-                scale_state: None,
             })
             .collect();
         sources.extend(enumerate_capturable_windows());
@@ -635,7 +641,11 @@ impl CaptureBackend for DxgiCaptureBackend {
         self.cas_strength = strength.clamp(0.0, 1.0);
     }
 
-    fn configure_atlas(&mut self, layout: &AtlasLayout) -> Result<()> {
+    fn configure_atlas(
+        &mut self,
+        layout: &AtlasLayout,
+        source_keys: &HashMap<CaptureSourceId, CaptureSourceKey>,
+    ) -> Result<()> {
         self.refresh_monitors()?;
         self.ensure_atlas_texture(layout.atlas_resolution)?;
         // Preserve live WGC window sessions across atlas reconfigurations (e.g. window resizes)
@@ -646,12 +656,18 @@ impl CaptureBackend for DxgiCaptureBackend {
 
         let setup_res: Result<()> = (|| {
             for tile in &layout.tiles {
-                match &tile.source_id {
-                    CaptureSourceId::Monitor { .. } => {
+                let Some(source_key) = source_keys.get(&tile.source_id) else {
+                    // The runtime keeps a placeholder tile for a temporarily unavailable source.
+                    // The atlas was cleared above, so leaving this region untouched shows an
+                    // unavailable (black) placeholder until the source returns.
+                    continue;
+                };
+                match source_key {
+                    CaptureSourceKey::Monitor { .. } => {
                         if let Some(existing) = self
                             .active_tiles
                             .iter_mut()
-                            .find(|t| t.descriptor.source_id == tile.source_id)
+                            .find(|t| t.descriptor.key == *source_key)
                         {
                             existing.atlas_rects.push(tile.atlas_rect);
                             continue;
@@ -660,12 +676,12 @@ impl CaptureBackend for DxgiCaptureBackend {
                         let desc = self
                             .monitors
                             .iter()
-                            .find(|m| m.source_id == tile.source_id)
+                            .find(|m| m.key == *source_key)
                             .cloned()
                             .ok_or_else(|| {
                                 anyhow!(
                                     "Requested capture source {:?} is not an available DXGI monitor",
-                                    tile.source_id
+                                    source_key
                                 )
                             })?;
 
@@ -697,7 +713,7 @@ impl CaptureBackend for DxgiCaptureBackend {
                             has_ever_acquired: false,
                         });
                     }
-                    CaptureSourceId::Window { hwnd } => {
+                    CaptureSourceKey::Window { hwnd } => {
                         let wgc_tile =
                             if let Some(pos) = prev_wgc.iter().position(|t| t.hwnd == *hwnd) {
                                 let mut existing = prev_wgc.swap_remove(pos);
@@ -873,20 +889,20 @@ impl CaptureBackend for DxgiCaptureBackend {
         Ok(any_dirty)
     }
 
-    fn atlas_native_texture(&self) -> *mut c_void {
-        self.atlas_tex
-            .as_ref()
-            .map_or(std::ptr::null_mut(), Interface::as_raw)
+    fn atlas_native_frame(&self) -> NativeFrame {
+        NativeFrame {
+            texture: self
+                .atlas_tex
+                .as_ref()
+                .map_or(std::ptr::null_mut(), Interface::as_raw),
+            device: self.nv_device.as_raw(),
+        }
     }
 
-    fn native_device(&self) -> *mut c_void {
-        self.nv_device.as_raw()
-    }
-
-    fn source_desktop_rect(&self, source: &CaptureSourceId) -> Option<(i32, i32, u32, u32)> {
+    fn source_desktop_rect(&self, source: &CaptureSourceKey) -> Option<(i32, i32, u32, u32)> {
         match source {
-            CaptureSourceId::Monitor { .. } => self.source_rects.get(source).copied(),
-            CaptureSourceId::Window { hwnd } => window_desktop_rect(*hwnd),
+            CaptureSourceKey::Monitor { .. } => self.source_rects.get(source).copied(),
+            CaptureSourceKey::Window { hwnd } => crate::display_mode::window_rect(*hwnd),
         }
     }
 }

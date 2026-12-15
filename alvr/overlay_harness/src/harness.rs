@@ -11,7 +11,7 @@ use alvr_common::{
 };
 use alvr_overlay_client::{
     HandOverlayInput, OverlayManager, RenderOverlayPanel, RenderUiSurface, UiFeedbackEvent,
-    UiSurfaceKind, ui_canvas::UiCanvas,
+    UiSoundEvent, UiSurfaceKind, ui_canvas::UiCanvas,
 };
 use alvr_overlay_protocol::{
     MouseButton, OverlayClientPacket, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket,
@@ -51,6 +51,8 @@ pub struct Harness {
     pub panels: Vec<PanelState>,
     pub last_hands: [HandOverlayInput; 2],
     pub last_head: Pose,
+    /// UI sound events emitted since startup (the OpenXR app plays/forwards these).
+    pub ui_sounds: Vec<UiSoundEvent>,
     last_status_push: Instant,
     last_metrics_push: Instant,
 }
@@ -72,6 +74,7 @@ impl Harness {
             panels: vec![],
             last_hands: [HandOverlayInput::default(); 2],
             last_head: default_head(),
+            ui_sounds: Vec::new(),
             last_status_push: Instant::now(),
             last_metrics_push: Instant::now(),
         };
@@ -156,6 +159,10 @@ impl Harness {
     ) -> Vec<UiFeedbackEvent> {
         self.last_head = head;
         self.last_hands = hands;
+        if let Some(ms) = self.manager.take_metrics_interval_request() {
+            self.server.metrics_interval =
+                std::time::Duration::from_millis(u64::from(ms.clamp(100, 5000)));
+        }
         if now.saturating_duration_since(self.last_status_push) >= std::time::Duration::from_secs(1)
         {
             self.last_status_push = now;
@@ -164,15 +171,17 @@ impl Harness {
         }
         if now.saturating_duration_since(self.last_metrics_push) >= self.server.metrics_interval {
             self.last_metrics_push = now;
-            let metrics = OverlayServerPacket::StreamMetrics(self.server.metrics());
-            self.deliver(metrics);
+            self.manager.handle_stream_metrics(self.server.metrics());
         }
         // No SteamVR behind the harness, so there are no raw buttons to filter.
         let (_, packets) = self
             .manager
             .update_interaction(now, head, hands, vec![], |_| None);
         self.pump(packets);
-        self.manager.take_feedback()
+        let feedback = self.manager.take_feedback();
+        self.ui_sounds
+            .extend(feedback.iter().filter_map(|event| event.sound));
+        feedback
     }
 
     /// Per-frame render data. Returns the panels and UI surfaces to submit as layers.
@@ -192,7 +201,7 @@ impl Harness {
                 size_m: p.size_meters.to_array(),
                 curved: matches!(
                     p.shape,
-                    alvr_overlay_protocol::OverlayShape::Cylinder { .. }
+                    alvr_overlay_client::OverlayShape::Cylinder { .. }
                 ),
                 opacity: p.opacity,
                 brightness: p.brightness,

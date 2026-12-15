@@ -406,6 +406,8 @@ dependencies = [
  "alvr_common",
  "alvr_overlay_client",
  "alvr_overlay_protocol",
+ "alvr_overlay_server",
+ "alvr_packets",
  "openxr",
  "serde",
  "serde_json",
@@ -427,6 +429,7 @@ name = "alvr_overlay_server"
 version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
+ "alvr_filesystem",
  "alvr_overlay_protocol",
  "alvr_session",
  "cc",
@@ -506,6 +509,7 @@ version = "21.0.0-dev17"
 dependencies = [
  "alvr_common",
  "alvr_filesystem",
+ "alvr_overlay_server",
  "alvr_packets",
  "alvr_server_core",
  "alvr_server_io",

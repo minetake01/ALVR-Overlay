@@ -9,6 +9,8 @@ license.workspace = true
 alvr_common.workspace = true
 alvr_overlay_client.workspace = true
 alvr_overlay_protocol.workspace = true
+alvr_overlay_server.workspace = true
+alvr_packets.workspace = true
 
 openxr = "0.21"
 serde = { version = "1", features = ["derive"] }

@@ -3,9 +3,8 @@ use alvr_common::{
     glam::UVec2,
     info, warn,
 };
-use alvr_overlay_protocol::{
-    SavedMonitorScale, ScaleStepDirection, SourceScaleState, same_aspect_ratio,
-};
+use crate::host_config::SavedMonitorScale;
+use alvr_overlay_protocol::{ScaleStepDirection, SourceScaleState, same_aspect_ratio};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -13,7 +12,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const DISPLAY_BACKUP_FILE: &str = "overlay_display_backup.json";
+const DISPLAY_BACKUP_FILE: &str = alvr_filesystem::OVERLAY_DISPLAY_BACKUP_FILE;
+const WINDOW_BACKUP_FILE: &str = alvr_filesystem::OVERLAY_WINDOW_BACKUP_FILE;
 
 /// Standard Windows DPI scale steps exposed by DisplayConfig (25% / 50% increments).
 pub const WINDOWS_DPI_SCALES: &[u32] = &[
@@ -38,13 +38,15 @@ pub struct SavedDisplayMode {
     pub dpi_percent: Option<u32>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct SavedWindowRect {
     left: i32,
     top: i32,
     width: u32,
     height: u32,
     was_maximized: bool,
+    #[serde(default)]
+    title: String,
 }
 
 /// One rung on a monitor's unified display-scale ladder, ordered from widest workspace
@@ -82,6 +84,42 @@ fn read_backups(config_dir: &Path) -> BTreeMap<String, SavedDisplayMode> {
 
 fn remove_backups(config_dir: &Path) {
     let _ = fs::remove_file(backup_path(config_dir));
+}
+
+fn window_backup_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(WINDOW_BACKUP_FILE)
+}
+
+fn write_window_backups(
+    config_dir: &Path,
+    saved: &HashMap<u64, SavedWindowRect>,
+) -> Result<()> {
+    if saved.is_empty() {
+        remove_window_backups(config_dir);
+        return Ok(());
+    }
+    fs::create_dir_all(config_dir)?;
+    let tmp = config_dir.join(format!("{WINDOW_BACKUP_FILE}.tmp"));
+    fs::write(&tmp, serde_json::to_string_pretty(saved)?)?;
+    fs::rename(&tmp, window_backup_path(config_dir))?;
+    Ok(())
+}
+
+fn read_window_backups(config_dir: &Path) -> HashMap<u64, SavedWindowRect> {
+    let Ok(text) = fs::read_to_string(window_backup_path(config_dir)) else {
+        return HashMap::new();
+    };
+    match serde_json::from_str(&text) {
+        Ok(saved) => saved,
+        Err(e) => {
+            warn!("Failed to read overlay window backup: {e:#}");
+            HashMap::new()
+        }
+    }
+}
+
+fn remove_window_backups(config_dir: &Path) {
+    let _ = fs::remove_file(window_backup_path(config_dir));
 }
 
 /// Builds the unified display-scale ladder for a monitor, ordered from widest workspace
@@ -416,6 +454,12 @@ pub fn pick_best_mode(
         })
 }
 
+/// Returns the desktop rectangle of a window, used both for display-scale control and for mapping
+/// overlay pointer coordinates back to the desktop.
+pub fn window_rect(hwnd_raw: u64) -> Option<(i32, i32, u32, u32)> {
+    platform::query_window_rect(hwnd_raw)
+}
+
 /// Manages temporary per-monitor resolution/DPI scaling and per-window resizing with crash-safe
 /// monitor backup persistence and automatic restoration on drop.
 pub struct DisplayModeController {
@@ -427,40 +471,49 @@ pub struct DisplayModeController {
 impl DisplayModeController {
     pub fn new(config_dir: PathBuf) -> Self {
         let mut ctrl = Self {
+            saved_originals: read_backups(&config_dir),
+            saved_windows: read_window_backups(&config_dir),
             config_dir,
-            saved_originals: BTreeMap::new(),
-            saved_windows: HashMap::new(),
         };
         ctrl.recover_stale_backups();
         ctrl
     }
 
     fn recover_stale_backups(&mut self) {
-        let stale = read_backups(&self.config_dir);
-        if stale.is_empty() {
-            return;
-        }
-        for orig in stale.values() {
-            warn!(
-                "Found stale display mode backup for {} ({}x{}@{}Hz, DPI {:?}); restoring original",
-                orig.device_name, orig.width, orig.height, orig.refresh_hz, orig.dpi_percent
-            );
-            if let Err(e) = platform::apply_mode(orig) {
-                warn!(
-                    "Failed to restore stale display mode backup for {}: {e:#}",
-                    orig.device_name
-                );
-            }
-            if let Some(dpi) = orig.dpi_percent
-                && let Err(e) = platform::set_dpi_percent(&orig.device_name, dpi)
-            {
-                warn!(
-                    "Failed to restore stale DPI scaling for {}: {e:#}",
-                    orig.device_name
-                );
+        let devices: Vec<String> = self.saved_originals.keys().cloned().collect();
+        for device in devices {
+            match self.restore_monitor(&device) {
+                Ok(true) => info!("Restored display {device} from crash backup"),
+                Ok(false) => {}
+                Err(e) => warn!("Failed to restore stale display mode backup for {device}: {e:#}"),
             }
         }
-        remove_backups(&self.config_dir);
+
+        let hwnds: Vec<u64> = self.saved_windows.keys().copied().collect();
+        for hwnd in hwnds {
+            let Some(saved) = self.saved_windows.get(&hwnd) else {
+                continue;
+            };
+            let title_matches =
+                platform::window_title(hwnd).is_some_and(|title| title == saved.title);
+            if !title_matches {
+                warn!(
+                    "Dropping stale window backup for 0x{hwnd:X}: the HWND now belongs to a different window"
+                );
+                let mut updated = self.saved_windows.clone();
+                updated.remove(&hwnd);
+                if let Err(e) = write_window_backups(&self.config_dir, &updated) {
+                    warn!("Failed to persist window backup cleanup: {e:#}");
+                }
+                self.saved_windows = updated;
+                continue;
+            }
+            match self.restore_window(hwnd) {
+                Ok(true) => info!("Restored window 0x{hwnd:X} from crash backup"),
+                Ok(false) => {}
+                Err(e) => warn!("Failed to restore stale window backup for 0x{hwnd:X}: {e:#}"),
+            }
+        }
     }
 
     fn monitor_ladder(
@@ -585,9 +638,10 @@ impl DisplayModeController {
             if !res_changed && newly_saved {
                 self.saved_originals.remove(device_name);
                 let _ = write_backups(&self.config_dir, &self.saved_originals);
-                return Err(e);
             }
-            warn!("Setting DPI scaling ({dpi}%) for {device_name} failed: {e:#}");
+            return Err(anyhow!(
+                "Setting DPI scaling ({dpi}%) for {device_name} failed: {e:#}"
+            ));
         }
 
         info!(
@@ -655,28 +709,24 @@ impl DisplayModeController {
 
     /// Restores a single monitor's original display mode and DPI scaling.
     pub fn restore_monitor(&mut self, device_name: &str) -> Result<bool> {
-        let Some(original) = self.saved_originals.remove(device_name) else {
+        let Some(original) = self.saved_originals.get(device_name).cloned() else {
             return Ok(false);
         };
         let current = platform::query_monitor_mode(device_name).ok();
-        let mode_res = if current
+        if current
             .as_ref()
             .is_none_or(|c| c.width != original.width || c.height != original.height)
         {
-            platform::apply_mode(&original)
-        } else {
-            Ok(())
-        };
-        if let Some(dpi) = original.dpi_percent
-            && let Err(e) = platform::set_dpi_percent(&original.device_name, dpi)
-        {
-            warn!(
-                "Failed to restore DPI scaling for {}: {e:#}",
-                original.device_name
-            );
+            platform::apply_mode(&original)?;
         }
-        let _ = write_backups(&self.config_dir, &self.saved_originals);
-        mode_res?;
+        if let Some(dpi) = original.dpi_percent
+        {
+            platform::set_dpi_percent(&original.device_name, dpi)?;
+        }
+        let mut updated = self.saved_originals.clone();
+        updated.remove(device_name);
+        write_backups(&self.config_dir, &updated)?;
+        self.saved_originals = updated;
         info!(
             "Restored display {} to {}x{}@{}Hz (DPI {:?})",
             original.device_name,
@@ -753,16 +803,31 @@ impl DisplayModeController {
         if target == orig && self.saved_windows.contains_key(&hwnd) {
             return self.restore_window(hwnd);
         }
-        self.saved_windows
-            .entry(hwnd)
-            .or_insert_with(|| SavedWindowRect {
+        let newly_saved = !self.saved_windows.contains_key(&hwnd);
+        if newly_saved {
+            self.saved_windows.insert(
+                hwnd,
+                SavedWindowRect {
                 left,
                 top,
                 width: cur_w,
                 height: cur_h,
                 was_maximized: platform::is_window_maximized(hwnd),
-            });
-        platform::resize_window(hwnd, target)?;
+                    title: platform::window_title(hwnd).unwrap_or_default(),
+                },
+            );
+            if let Err(e) = write_window_backups(&self.config_dir, &self.saved_windows) {
+                self.saved_windows.remove(&hwnd);
+                return Err(e);
+            }
+        }
+        if let Err(e) = platform::resize_window(hwnd, target) {
+            if newly_saved {
+                self.saved_windows.remove(&hwnd);
+                let _ = write_window_backups(&self.config_dir, &self.saved_windows);
+            }
+            return Err(e);
+        }
         info!(
             "Resized window 0x{hwnd:X} from {}x{} to {}x{}",
             cur.x, cur.y, target.x, target.y
@@ -772,10 +837,14 @@ impl DisplayModeController {
 
     /// Restores a window to its original position, size, and maximized state.
     pub fn restore_window(&mut self, hwnd: u64) -> Result<bool> {
-        let Some(orig) = self.saved_windows.remove(&hwnd) else {
+        let Some(orig) = self.saved_windows.get(&hwnd).cloned() else {
             return Ok(false);
         };
         platform::restore_window_rect(hwnd, orig.left, orig.top, orig.width, orig.height, orig.was_maximized)?;
+        let mut updated = self.saved_windows.clone();
+        updated.remove(&hwnd);
+        write_window_backups(&self.config_dir, &updated)?;
+        self.saved_windows = updated;
         info!(
             "Restored window 0x{hwnd:X} to {}x{}",
             orig.width, orig.height
@@ -800,7 +869,10 @@ impl DisplayModeController {
             match self.restore_window(hwnd) {
                 Ok(true) => any_restored = true,
                 Ok(false) => {}
-                Err(e) => warn!("Failed to restore window 0x{hwnd:X}: {e:#}"),
+                Err(e) => {
+                    warn!("Failed to restore window 0x{hwnd:X}: {e:#}");
+                    last_err = Some(e);
+                }
             }
         }
         if let Some(e) = last_err {
@@ -844,9 +916,9 @@ mod platform {
                 MonitorFromWindow, RDW_ALLCHILDREN, RDW_INVALIDATE, RDW_UPDATENOW, RedrawWindow,
             },
             UI::WindowsAndMessaging::{
-                GWL_STYLE, GetWindowLongW, GetWindowRect, IsWindow, IsZoomed, SW_MAXIMIZE,
-                SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowPos,
-                ShowWindow, WS_THICKFRAME,
+                GWL_STYLE, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+                IsWindow, IsZoomed, SW_MAXIMIZE, SW_RESTORE, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+                SWP_NOZORDER, SetWindowPos, ShowWindow, WS_THICKFRAME,
             },
         },
         core::PCWSTR,
@@ -1166,6 +1238,23 @@ mod platform {
         unsafe { IsZoomed(hwnd).as_bool() }
     }
 
+    pub fn window_title(hwnd_raw: u64) -> Option<String> {
+        let hwnd = HWND(hwnd_raw as usize as *mut _);
+        if !unsafe { IsWindow(Some(hwnd)).as_bool() } {
+            return None;
+        }
+        let len = unsafe { GetWindowTextLengthW(hwnd) };
+        if len <= 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len + 1) as usize];
+        let written = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        if written <= 0 {
+            return None;
+        }
+        Some(String::from_utf16_lossy(&buf[..written as usize]))
+    }
+
     pub fn query_window_rect(hwnd_raw: u64) -> Option<(i32, i32, u32, u32)> {
         let hwnd = HWND(hwnd_raw as usize as *mut _);
         let mut rect = RECT::default();
@@ -1319,6 +1408,10 @@ mod platform {
 
     pub fn is_window_maximized(_hwnd_raw: u64) -> bool {
         false
+    }
+
+    pub fn window_title(_hwnd_raw: u64) -> Option<String> {
+        None
     }
 
     pub fn query_window_rect(_hwnd_raw: u64) -> Option<(i32, i32, u32, u32)> {
@@ -1514,6 +1607,32 @@ mod tests {
         assert_eq!(read_backups(&dir), map);
         remove_backups(&dir);
         assert!(read_backups(&dir).is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn window_backups_roundtrip_with_title_identity() {
+        let dir = std::env::temp_dir().join(format!(
+            "alvr_display_window_backup_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let mut saved = HashMap::new();
+        saved.insert(
+            0x1234,
+            SavedWindowRect {
+                left: 10,
+                top: 20,
+                width: 800,
+                height: 600,
+                was_maximized: false,
+                title: "Editor".into(),
+            },
+        );
+        write_window_backups(&dir, &saved).unwrap();
+        assert_eq!(read_window_backups(&dir), saved);
+        write_window_backups(&dir, &HashMap::new()).unwrap();
+        assert!(read_window_backups(&dir).is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -1157,12 +1157,12 @@ fn connection_pipeline(
                     return;
                 };
 
-                let mut overlay_metrics = None;
+                let mut telemetry_snapshot = None;
                 if let Some(stats) = &mut *ctx.statistics_manager.write() {
                     let timestamp = client_stats.target_timestamp;
                     let decoder_latency = client_stats.video_decode;
                     let (network_latency, game_latency) = stats.report_statistics(client_stats);
-                    overlay_metrics = stats.take_overlay_metrics();
+                    telemetry_snapshot = stats.take_telemetry_snapshot();
 
                     ctx.events_sender
                         .send(ServerCoreEvent::GameRenderLatencyFeedback(game_latency))
@@ -1177,12 +1177,10 @@ fn connection_pipeline(
                     );
                 }
 
-                if let Some(metrics) = overlay_metrics {
+                if let Some(metrics) = telemetry_snapshot {
                     control_sender
                         .lock()
-                        .send_header(&ServerControlPacket::Overlay(
-                            alvr_overlay_protocol::OverlayServerPacket::StreamMetrics(metrics),
-                        ))
+                        .send_header(&ServerControlPacket::StreamMetrics(metrics))
                         .ok();
                 }
             }
@@ -1198,9 +1196,11 @@ fn connection_pipeline(
         CodecType::H264 => CodecType::H264,
         CodecType::Hevc | CodecType::AV1 => CodecType::Hevc,
     };
+    let overlay_layout = crate::FILESYSTEM_LAYOUT.get().unwrap();
     let overlay_runtime = Arc::new(alvr_overlay_server::start_default_runtime(
         overlay_codec,
-        crate::FILESYSTEM_LAYOUT.get().unwrap().config_dir.clone(),
+        overlay_layout.config_dir.clone(),
+        overlay_layout.executables_dir.clone(),
         OverlayServerCallbacks {
             send_control: Arc::new({
                 let control_sender = Arc::clone(&control_sender);
@@ -1451,15 +1451,12 @@ fn connection_pipeline(
                             .send(ServerCoreEvent::ProximityState(headset_is_worn))
                             .ok();
                     }
-                    ClientControlPacket::Overlay(packet) => {
-                        if let alvr_overlay_protocol::OverlayClientPacket::SetMetricsIntervalMs(ms) =
-                            &packet
-                            && let Some(stats) = &mut *ctx.statistics_manager.write()
-                        {
-                            stats.set_overlay_metrics_interval(Duration::from_millis(u64::from(
-                                *ms,
-                            )));
+                    ClientControlPacket::SetMetricsIntervalMs(ms) => {
+                        if let Some(stats) = &mut *ctx.statistics_manager.write() {
+                            stats.set_telemetry_interval(Duration::from_millis(u64::from(ms)));
                         }
+                    }
+                    ClientControlPacket::Overlay(packet) => {
                         overlay_runtime.handle_client_packet(packet);
                     }
                     ClientControlPacket::Reserved(_) | ClientControlPacket::ReservedBuffer(_) => (),

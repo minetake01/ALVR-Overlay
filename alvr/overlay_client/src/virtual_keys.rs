@@ -75,10 +75,25 @@ pub enum ModifierIndicator {
     Locked,
 }
 
-/// Identifies a key button (surface tag + button index) for repeat / slide-off tracking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum KeySurface {
+    Keyboard,
+    Numpad,
+}
+
+impl KeySurface {
+    /// All key surfaces, in manager storage order.
+    pub const ALL: [KeySurface; 2] = [KeySurface::Keyboard, KeySurface::Numpad];
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+/// Identifies a key button (surface + button index) for repeat / slide-off tracking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeySlot {
-    pub surface: u8,
+    pub surface: KeySurface,
     pub button: usize,
 }
 
@@ -334,6 +349,18 @@ impl VirtualKeyboard {
         }
     }
 
+    /// Releases keys held on one key surface (for example when only the numpad closes while the
+    /// keyboard stays open). Modifiers stay active while another key surface remains usable.
+    pub fn release_surface(&mut self, out: &mut Vec<OverlayClientPacket>, surface: KeySurface) {
+        for hand in 0..HANDS {
+            if let Some(key) = self.keys[hand]
+                && key.slot.surface == surface
+            {
+                self.release_key(out, hand);
+            }
+        }
+    }
+
     /// Per input frame for `hand`, before UI hit testing. Releases this hand's key when the
     /// trigger is up or the ray left the key last frame, and its modifier press on trigger release.
     pub fn begin_frame(
@@ -398,8 +425,14 @@ mod tests {
     const CTRL: u16 = 0x11;
     const ALT: u16 = 0x12;
     const WIN: u16 = 0x5B;
-    const A: KeySlot = KeySlot { surface: 0, button: 1 };
-    const TAB: KeySlot = KeySlot { surface: 0, button: 2 };
+    const A: KeySlot = KeySlot {
+        surface: KeySurface::Keyboard,
+        button: 1,
+    };
+    const TAB: KeySlot = KeySlot {
+        surface: KeySurface::Keyboard,
+        button: 2,
+    };
 
     fn events(out: &mut Vec<OverlayClientPacket>) -> Vec<(u16, bool)> {
         out.drain(..)

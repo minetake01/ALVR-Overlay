@@ -13,7 +13,11 @@
 //! - The overlay server only forwards input to a pipe server whose image is the helper executable
 //!   shipped next to the streamer, so a squatting process cannot capture VR keyboard input.
 
-use crate::{host_config::load_host_config, traits::InputInjector, win32::input::Win32InputInjector};
+use crate::{
+    host_config::load_host_config,
+    traits::{InputInjector, InputRelayControl},
+    win32::input::Win32InputInjector,
+};
 use alvr_common::anyhow::{Context, Result, anyhow, bail};
 use alvr_overlay_protocol::{OverlayKeyEvent, OverlayPointerEvent};
 use serde::{Deserialize, Serialize};
@@ -29,6 +33,10 @@ use std::{
     path::{Path, PathBuf},
     thread,
     time::Duration,
+};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
 };
 use windows::{
     Win32::{
@@ -71,8 +79,6 @@ use windows::{
     core::{HSTRING, PCWSTR, PWSTR, w},
 };
 
-/// File name of the elevated helper executable, shipped next to `ALVR Dashboard.exe`.
-pub const INPUT_HELPER_EXE: &str = "alvr_overlay_input_helper.exe";
 /// Only `vrserver.exe` (which hosts the ALVR driver and overlay server) may drive the helper.
 const ALLOWED_CLIENT_EXE: &str = "vrserver.exe";
 const MAX_MESSAGE_BYTES: usize = 1 << 20;
@@ -156,7 +162,7 @@ pub fn launch_elevated_helper_with_args(
     params: &str,
     wait_for_exit: bool,
 ) -> Result<()> {
-    let exe = executables_dir.join(INPUT_HELPER_EXE);
+    let exe = executables_dir.join(alvr_filesystem::overlay_input_helper_fname());
     if !exe.is_file() {
         bail!("{} not found", exe.display());
     }
@@ -253,24 +259,49 @@ const RECONNECT_INTERVAL: Duration = Duration::from_secs(2);
 pub struct RelayInputInjector {
     local: Win32InputInjector,
     helper_exe: PathBuf,
-    relay_enabled: bool,
+    relay_enabled: Arc<AtomicBool>,
+    observed_enabled: bool,
     client: Option<HelperClient>,
     last_connect_attempt: Option<std::time::Instant>,
 }
 
+/// Control handle shared with the generic runtime so the elevation concept stays out of
+/// [`InputInjector`].
+pub struct RelayControl {
+    enabled: Arc<AtomicBool>,
+}
+
+impl InputRelayControl for RelayControl {
+    fn set_elevated_relay(&mut self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+    }
+}
+
 impl RelayInputInjector {
-    pub fn new(executables_dir: &Path) -> Self {
-        Self {
+    pub fn new_with_control(executables_dir: &Path) -> (Self, RelayControl) {
+        let enabled = Arc::new(AtomicBool::new(false));
+        let injector = Self {
             local: Win32InputInjector::new(),
-            helper_exe: executables_dir.join(INPUT_HELPER_EXE),
-            relay_enabled: false,
+            helper_exe: executables_dir.join(alvr_filesystem::overlay_input_helper_fname()),
+            relay_enabled: Arc::clone(&enabled),
+            observed_enabled: false,
             client: None,
             last_connect_attempt: None,
-        }
+        };
+        (injector, RelayControl { enabled })
     }
 
     fn relay(&mut self, msg: &HelperMessage) -> bool {
-        if !self.relay_enabled {
+        let enabled = self.relay_enabled.load(Ordering::Relaxed);
+        if enabled != self.observed_enabled {
+            self.observed_enabled = enabled;
+            self.last_connect_attempt = None;
+            if !enabled {
+                // Dropping the pipe makes the helper release keys it still holds.
+                self.client = None;
+            }
+        }
+        if !enabled {
             return false;
         }
         if self.client.is_none() {
@@ -341,14 +372,6 @@ impl InputInjector for RelayInputInjector {
         self.local.inject_key(event)
     }
 
-    fn set_elevated_relay(&mut self, enabled: bool) {
-        self.relay_enabled = enabled;
-        self.last_connect_attempt = None;
-        if !enabled {
-            // Dropping the pipe makes the helper release keys it still holds.
-            self.client = None;
-        }
-    }
 }
 
 pub fn current_user_sid_string() -> Result<String> {

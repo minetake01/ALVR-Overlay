@@ -1,9 +1,10 @@
 use crate::{
     atlas::{AtlasPacker, FramePacer},
     display_mode::DisplayModeController,
-    host_config::{host_config_modified_time, load_host_config, save_host_config},
+    host_config::{host_config_modified_time, load_host_config, update_host_config},
     traits::{
-        CaptureBackend, EncoderBackend, InputInjector, NotificationBackend, SystemStatusBackend,
+        CaptureBackend, CaptureSourceKey, EncoderBackend, InputInjector, InputRelayControl,
+        NotificationBackend, PlatformCaptureSource, SystemStatusBackend,
     },
     voice::VoiceSessionController,
 };
@@ -12,16 +13,17 @@ use alvr_common::{
     error,
     glam::UVec2,
     info,
+    warn,
     parking_lot::{Condvar, Mutex},
 };
 use alvr_overlay_protocol::{
-    AtlasLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo, OverlayClientPacket,
-    OverlayDecoderConfig, OverlayId, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket,
-    OverlayVideoPacketHeader,
+    AtlasLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo, CaptureSourceKind,
+    OverlayClientPacket, OverlayDecoderConfig, OverlayId, OverlayKeyEvent, OverlayPointerEvent,
+    OverlayServerPacket, OverlayVideoPacketHeader, VoiceStatus,
 };
 use alvr_session::CodecType;
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     path::PathBuf,
     sync::Arc,
     thread::{self, JoinHandle},
@@ -34,6 +36,13 @@ const DEFAULT_MAX_FPS: u32 = 60;
 const DEFAULT_MAX_ATLAS_RES: UVec2 = UVec2::new(3840, 2160);
 const SYSTEM_STATUS_INTERVAL: Duration = Duration::from_millis(500);
 const HOST_CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(1);
+const MAX_RUNTIME_RETRIES: u32 = 3;
+const SOURCE_POLL_INTERVAL: Duration = Duration::from_secs(2);
+const PLACEHOLDER_TILE_RESOLUTION: UVec2 = UVec2::new(512, 256);
+
+fn runtime_retry_backoff(attempt: u32) -> Duration {
+    Duration::from_millis(500u64 << attempt.saturating_sub(1).min(3))
+}
 
 pub struct OverlayServerCallbacks {
     pub send_control: Arc<dyn Fn(OverlayServerPacket) + Send + Sync>,
@@ -119,8 +128,76 @@ pub struct PlatformBackends {
     pub capture: Box<dyn CaptureBackend>,
     pub encoder: Box<dyn EncoderBackend>,
     pub input: Box<dyn InputInjector>,
+    pub input_relay: Option<Box<dyn InputRelayControl>>,
     pub system: Box<dyn SystemStatusBackend>,
     pub notifications: Box<dyn NotificationBackend>,
+}
+
+impl PlatformBackends {
+    fn set_elevated_relay(&mut self, enabled: bool) {
+        if let Some(relay) = &mut self.input_relay {
+            relay.set_elevated_relay(enabled);
+        }
+    }
+}
+
+#[derive(Default)]
+struct SourceIdRegistry {
+    stable_ids: HashMap<String, CaptureSourceId>,
+    next_window_id: u64,
+    by_id: HashMap<CaptureSourceId, CaptureSourceKey>,
+}
+
+impl SourceIdRegistry {
+    fn assign(
+        &mut self,
+        sources: &[PlatformCaptureSource],
+    ) -> HashMap<CaptureSourceKey, CaptureSourceId> {
+        let mut assigned = HashMap::new();
+        for source in sources {
+            let id = if let Some(id) = self.stable_ids.get(&source.stable_key) {
+                *id
+            } else {
+                let id = match &source.key {
+                    CaptureSourceKey::Monitor { .. } => {
+                        CaptureSourceId(stable_hash_id(&source.stable_key))
+                    }
+                    CaptureSourceKey::Window { .. } => {
+                        self.next_window_id = self.next_window_id.wrapping_add(1).max(1);
+                        CaptureSourceId(0x8000_0000_0000_0000 | self.next_window_id)
+                    }
+                };
+                self.stable_ids.insert(source.stable_key.clone(), id);
+                id
+            };
+            assigned.insert(source.key.clone(), id);
+        }
+        self.by_id.clear();
+        for (key, id) in &assigned {
+            self.by_id.insert(*id, key.clone());
+        }
+        assigned
+    }
+
+    fn key_for(&self, id: &CaptureSourceId) -> Option<&CaptureSourceKey> {
+        self.by_id.get(id)
+    }
+}
+
+fn stable_hash_id(stable_key: &str) -> u64 {
+    // FNV-1a gives a deterministic identity for monitors that survives host restarts. The high
+    // bit is reserved for ephemeral per-session window identities.
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for byte in stable_key.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash & 0x7fff_ffff_ffff_ffff
+}
+
+struct EnumeratedSources {
+    infos: Vec<CaptureSourceInfo>,
+    keys: HashMap<CaptureSourceId, CaptureSourceKey>,
 }
 
 fn run_worker(
@@ -136,6 +213,9 @@ fn run_worker(
     let mut streaming_active = false;
     let mut has_captured_frame = false;
     let mut last_csd: Option<Vec<u8>> = None;
+    let mut retry_tiles: Option<Vec<(OverlayId, CaptureSourceId)>> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut retry_attempts = 0u32;
     let mut host_cfg = load_host_config(&config_dir);
     let mut last_cfg_mtime = host_config_modified_time(&config_dir);
     let mut max_fps = host_cfg.max_fps.clamp(1, 120);
@@ -151,15 +231,18 @@ fn run_worker(
     backends
         .capture
         .set_sharpening(host_cfg.pre_encode_sharpening);
-    backends
-        .input
-        .set_elevated_relay(host_cfg.elevated_input_helper);
+    backends.set_elevated_relay(host_cfg.elevated_input_helper);
     let mut last_status_sent = Instant::now() - SYSTEM_STATUS_INTERVAL;
     let mut last_sent_status: Option<alvr_overlay_protocol::HostSystemStatus> = None;
     let mut last_cfg_poll = Instant::now();
+    let mut last_source_poll = Instant::now();
+    let mut last_source_ids: Vec<CaptureSourceId> = Vec::new();
     let mut voice_ctrl = VoiceSessionController::new();
-    let mut last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
+    let last_voice_status = Arc::new(Mutex::new(
+        voice_ctrl.current_status(&config_dir, &host_cfg),
+    ));
     let mut display_mode = DisplayModeController::new(config_dir.clone());
+    let mut source_ids = SourceIdRegistry::default();
     let mut pending_display_refresh = false;
     let epoch = Instant::now();
 
@@ -174,13 +257,16 @@ fn run_worker(
     }
 
     // Sync initial host config & voice state to VR client (opt-in voice defaults to Disabled)
-    (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
-    (callbacks.send_control)(OverlayServerPacket::VoiceStatus(last_voice_status.clone()));
+    (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.shared()));
+    (callbacks.send_control)(OverlayServerPacket::VoiceStatus(
+        last_voice_status.lock().clone(),
+    ));
 
     // Proactively send initial available monitors so client can open immediately.
-    match enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res) {
+    match enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res, &mut source_ids) {
         Ok(sources) => {
-            (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+            last_source_ids = sources.infos.iter().map(|source| source.id).collect();
+            (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources.infos));
         }
         Err(e) => {
             let msg = format!("Overlay source enumeration failed: {e:#}");
@@ -211,9 +297,11 @@ fn run_worker(
         for cmd in pending {
             match cmd {
                 OverlayClientPacket::RequestSources => {
-                    match enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res) {
+                    match enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res, &mut source_ids) {
                         Ok(sources) => {
-                            (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+                            (callbacks.send_control)(OverlayServerPacket::AvailableSources(
+                                sources.infos,
+                            ));
                         }
                         Err(e) => {
                             let msg = format!("Overlay source enumeration failed: {e:#}");
@@ -226,6 +314,9 @@ fn run_worker(
                     pacer.request_idr();
                 }
                 OverlayClientPacket::SetStreamingActive(active) => {
+                    retry_tiles = None;
+                    retry_at = None;
+                    retry_attempts = 0;
                     if !active {
                         streaming_active = false;
                     } else if active_layout.is_some() {
@@ -234,20 +325,28 @@ fn run_worker(
                     } else {
                         // Client turned overlay on without explicitly picking tiles yet:
                         // default to the primary monitor so single-click toggle works immediately.
-                        match backends.capture.enumerate_sources() {
+                        match enumerate_enriched_sources(
+                            &mut backends,
+                            &display_mode,
+                            max_atlas_res,
+                            &mut source_ids,
+                        ) {
                             Ok(sources) => {
                                 if let Some(primary) = sources
+                                    .infos
                                     .iter()
                                     .find(|s| s.is_primary)
-                                    .or_else(|| sources.first())
+                                    .or_else(|| sources.infos.first())
                                 {
-                                    let requested = vec![(OverlayId(1), primary.id.clone())];
+                                    let requested = vec![(OverlayId(1), primary.id)];
                                     if let Err(e) = reconfigure_pipeline(
                                         &requested,
                                         max_atlas_res,
                                         max_fps,
                                         bitrate_bps,
                                         codec,
+                                        &display_mode,
+                                        &mut source_ids,
                                         &mut packer,
                                         &mut pacer,
                                         &mut backends,
@@ -300,6 +399,9 @@ fn run_worker(
                     max_atlas_resolution,
                     max_fps: requested_fps,
                 } => {
+                    retry_tiles = None;
+                    retry_at = None;
+                    retry_attempts = 0;
                     max_atlas_res = max_atlas_resolution;
                     max_fps = requested_fps.clamp(1, 120);
                     if tiles.is_empty() {
@@ -316,6 +418,8 @@ fn run_worker(
                         max_fps,
                         bitrate_bps,
                         codec,
+                        &display_mode,
+                        &mut source_ids,
                         &mut packer,
                         &mut pacer,
                         &mut backends,
@@ -345,7 +449,8 @@ fn run_worker(
                     };
                     if let Some(layout) = &active_layout
                         && let Some(tile) = layout.tiles.iter().find(|t| t.overlay_id == overlay_id)
-                        && let Some(rect) = backends.capture.source_desktop_rect(&tile.source_id)
+                        && let Some(source_key) = source_ids.key_for(&tile.source_id)
+                        && let Some(rect) = backends.capture.source_desktop_rect(source_key)
                         && let Err(e) = backends.input.inject_pointer(event, rect)
                     {
                         error!("Overlay pointer injection failed: {e:#}");
@@ -356,29 +461,37 @@ fn run_worker(
                         error!("Overlay key injection failed: {e:#}");
                     }
                 }
-                OverlayClientPacket::UpdateHostConfig(new_cfg) => {
-                    host_cfg = new_cfg;
-                    voice_ctrl.on_config_updated(&host_cfg);
-                    backends
-                        .input
-                        .set_elevated_relay(host_cfg.elevated_input_helper);
-                    if let Err(e) = save_host_config(&config_dir, &host_cfg) {
-                        error!("Failed to save overlay host config: {e:#}");
-                    }
-                    last_cfg_mtime = host_config_modified_time(&config_dir);
-                    let vs = voice_ctrl.current_status(&config_dir, &host_cfg);
-                    if vs != last_voice_status {
-                        last_voice_status = vs.clone();
-                        (callbacks.send_control)(OverlayServerPacket::VoiceStatus(vs));
+                OverlayClientPacket::UpdateSharedHostConfig {
+                    max_fps: requested_fps,
+                    notifications_enabled,
+                } => {
+                    // The file is the single source of truth. Let the normal poll below apply the
+                    // change so the headset and Dashboard take exactly the same code path.
+                    match update_host_config(&config_dir, |cfg| {
+                        cfg.max_fps = requested_fps;
+                        cfg.notifications_enabled = notifications_enabled;
+                    }) {
+                        Ok(_) => {
+                            last_cfg_mtime = None;
+                            last_cfg_poll = Instant::now() - HOST_CONFIG_POLL_INTERVAL;
+                        }
+                        Err(e) => {
+                            let msg =
+                                format!("Failed to save shared overlay settings: {e:#}");
+                            error!("{msg}");
+                            (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                        }
                     }
                 }
                 OverlayClientPacket::VoiceToggle => {
                     let send_control = Arc::clone(&callbacks.send_control);
+                    let last_status = Arc::clone(&last_voice_status);
                     let q_text = Arc::clone(&queue);
                     voice_ctrl.toggle(
                         config_dir.clone(),
                         &host_cfg,
                         Arc::new(move |status| {
+                            *last_status.lock() = status.clone();
                             (send_control)(OverlayServerPacket::VoiceStatus(status));
                         }),
                         Arc::new(move |text| {
@@ -391,7 +504,6 @@ fn run_worker(
                             }
                         }),
                     );
-                    last_voice_status = voice_ctrl.current_status(&config_dir, &host_cfg);
                 }
                 OverlayClientPacket::SetMasterVolume { volume, muted } => {
                     if let Err(e) = backends.system.set_master_volume(AudioDeviceVolume {
@@ -409,39 +521,46 @@ fn run_worker(
                 OverlayClientPacket::SetHandOverlayCapture { left, right } => {
                     (callbacks.on_hand_overlay_capture)(left, right);
                 }
-                OverlayClientPacket::SetMetricsIntervalMs(_) => {
-                    // Handled directly by `alvr_server_core` StatisticsManager.
-                }
                 OverlayClientPacket::AdjustSourceScale {
                     source_id,
                     direction,
                     max_resolution,
-                } => match source_id {
-                    CaptureSourceId::Monitor { device_name, .. } => {
+                } => match source_ids.key_for(&source_id).cloned() {
+                    Some(CaptureSourceKey::Monitor { device_name }) => {
                         match display_mode.step_monitor(&device_name, direction, max_resolution) {
                             Ok(Some((applied, is_original))) => {
                                 pending_display_refresh = true;
-                                if is_original {
-                                    host_cfg.saved_monitor_scales.remove(&device_name);
-                                } else {
-                                    host_cfg.saved_monitor_scales.insert(device_name, applied);
+                                match update_host_config(&config_dir, |cfg| {
+                                    if is_original {
+                                        cfg.saved_monitor_scales.remove(&device_name);
+                                    } else {
+                                        cfg.saved_monitor_scales
+                                            .insert(device_name.clone(), applied);
+                                    }
+                                }) {
+                                    Ok(_) => {
+                                        last_cfg_mtime = None;
+                                        last_cfg_poll =
+                                            Instant::now() - HOST_CONFIG_POLL_INTERVAL;
+                                    }
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "Failed to save display scale for {device_name}: {e:#}"
+                                        );
+                                        error!("{msg}");
+                                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                                    }
                                 }
-                                if let Err(e) = save_host_config(&config_dir, &host_cfg) {
-                                    error!("Failed to save monitor display scale: {e:#}");
-                                }
-                                last_cfg_mtime = host_config_modified_time(&config_dir);
-                                (callbacks.send_control)(OverlayServerPacket::HostConfig(
-                                    host_cfg.clone(),
-                                ));
                             }
                             Ok(None) => {
                                 if let Ok(sources) = enumerate_enriched_sources(
                                     &mut backends,
                                     &display_mode,
                                     max_atlas_res,
+                                    &mut source_ids,
                                 ) {
                                     (callbacks.send_control)(
-                                        OverlayServerPacket::AvailableSources(sources),
+                                        OverlayServerPacket::AvailableSources(sources.infos),
                                     );
                                 }
                             }
@@ -453,7 +572,7 @@ fn run_worker(
                             }
                         }
                     }
-                    CaptureSourceId::Window { hwnd } => {
+                    Some(CaptureSourceKey::Window { hwnd }) => {
                         match display_mode.step_window(hwnd, direction, max_resolution) {
                             Ok(true) => {
                                 pending_display_refresh = true;
@@ -463,9 +582,10 @@ fn run_worker(
                                     &mut backends,
                                     &display_mode,
                                     max_atlas_res,
+                                    &mut source_ids,
                                 ) {
                                     (callbacks.send_control)(
-                                        OverlayServerPacket::AvailableSources(sources),
+                                        OverlayServerPacket::AvailableSources(sources.infos),
                                     );
                                 }
                             }
@@ -476,19 +596,34 @@ fn run_worker(
                             }
                         }
                     }
+                    None => {
+                        let msg = format!("Unknown overlay capture source {source_id:?}");
+                        error!("{msg}");
+                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                    }
                 },
-                OverlayClientPacket::RestoreSourceScale { source_id } => match source_id {
-                    CaptureSourceId::Monitor { device_name, .. } => {
+                OverlayClientPacket::RestoreSourceScale { source_id } => match source_ids
+                    .key_for(&source_id)
+                    .cloned()
+                {
+                    Some(CaptureSourceKey::Monitor { device_name }) => {
                         match display_mode.restore_monitor(&device_name) {
                             Ok(changed) => {
-                                if host_cfg.saved_monitor_scales.remove(&device_name).is_some() {
-                                    if let Err(e) = save_host_config(&config_dir, &host_cfg) {
-                                        error!("Failed to save host config after restore: {e:#}");
+                                match update_host_config(&config_dir, |cfg| {
+                                    cfg.saved_monitor_scales.remove(&device_name);
+                                }) {
+                                    Ok(_) => {
+                                        last_cfg_mtime = None;
+                                        last_cfg_poll =
+                                            Instant::now() - HOST_CONFIG_POLL_INTERVAL;
                                     }
-                                    last_cfg_mtime = host_config_modified_time(&config_dir);
-                                    (callbacks.send_control)(OverlayServerPacket::HostConfig(
-                                        host_cfg.clone(),
-                                    ));
+                                    Err(e) => {
+                                        let msg = format!(
+                                            "Failed to save host config after restore: {e:#}"
+                                        );
+                                        error!("{msg}");
+                                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                                    }
                                 }
                                 if changed {
                                     pending_display_refresh = true;
@@ -496,9 +631,10 @@ fn run_worker(
                                     &mut backends,
                                     &display_mode,
                                     max_atlas_res,
+                                    &mut source_ids,
                                 ) {
                                     (callbacks.send_control)(
-                                        OverlayServerPacket::AvailableSources(sources),
+                                        OverlayServerPacket::AvailableSources(sources.infos),
                                     );
                                 }
                             }
@@ -510,7 +646,7 @@ fn run_worker(
                             }
                         }
                     }
-                    CaptureSourceId::Window { hwnd } => match display_mode.restore_window(hwnd) {
+                    Some(CaptureSourceKey::Window { hwnd }) => match display_mode.restore_window(hwnd) {
                         Ok(true) => {
                             pending_display_refresh = true;
                         }
@@ -519,9 +655,10 @@ fn run_worker(
                                 &mut backends,
                                 &display_mode,
                                 max_atlas_res,
+                                &mut source_ids,
                             ) {
                                 (callbacks.send_control)(OverlayServerPacket::AvailableSources(
-                                    sources,
+                                    sources.infos,
                                 ));
                             }
                         }
@@ -531,6 +668,11 @@ fn run_worker(
                             (callbacks.send_control)(OverlayServerPacket::Error(msg));
                         }
                     },
+                    None => {
+                        let msg = format!("Unknown overlay capture source {source_id:?}");
+                        error!("{msg}");
+                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                    }
                 },
             }
         }
@@ -543,6 +685,7 @@ fn run_worker(
                 bitrate_bps,
                 codec,
                 &display_mode,
+                &mut source_ids,
                 &mut packer,
                 &mut pacer,
                 &mut backends,
@@ -566,7 +709,9 @@ fn run_worker(
             last_status_sent = now;
         }
         for notif in backends.notifications.drain_notifications() {
-            (callbacks.send_control)(OverlayServerPacket::Notification(notif));
+            if host_cfg.notifications_enabled {
+                (callbacks.send_control)(OverlayServerPacket::Notification(notif));
+            }
         }
 
         // Watch for ALVR Dashboard edits to overlay_host_config.json or completed model downloads.
@@ -586,9 +731,15 @@ fn run_worker(
 
                     host_cfg = updated;
                     voice_ctrl.on_config_updated(&host_cfg);
-                    backends
-                        .input
-                        .set_elevated_relay(host_cfg.elevated_input_helper);
+                    {
+                        let current = voice_ctrl.current_status(&config_dir, &host_cfg);
+                        let mut last = last_voice_status.lock();
+                        if *last != current {
+                            *last = current.clone();
+                            (callbacks.send_control)(OverlayServerPacket::VoiceStatus(current));
+                        }
+                    }
+                    backends.set_elevated_relay(host_cfg.elevated_input_helper);
 
                     let mut display_changed = false;
                     if !host_cfg.auto_apply_display_scale && prev_auto {
@@ -648,14 +799,17 @@ fn run_worker(
                         pacer.mark_dirty();
                     }
 
-                    (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.clone()));
+                    (callbacks.send_control)(OverlayServerPacket::HostConfig(host_cfg.shared()));
 
                     if display_changed
                         && let Ok(sources) =
-                            enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res)
+                            enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res, &mut source_ids)
                     {
-                        (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+                        (callbacks.send_control)(OverlayServerPacket::AvailableSources(
+                            sources.infos,
+                        ));
                     }
+
 
                     // Live-reconfigure active pipeline if Dashboard changed encoding or display mode.
                     if (bitrate_bps != prev_bitrate
@@ -676,6 +830,8 @@ fn run_worker(
                                 max_fps,
                                 bitrate_bps,
                                 codec,
+                                &display_mode,
+                                &mut source_ids,
                                 &mut packer,
                                 &mut pacer,
                                 &mut backends,
@@ -702,15 +858,136 @@ fn run_worker(
             }
             if !voice_ctrl.is_busy() {
                 let vs = voice_ctrl.current_status(&config_dir, &host_cfg);
-                if vs != last_voice_status {
-                    last_voice_status = vs.clone();
+                let changed = {
+                    let mut last = last_voice_status.lock();
+                    if vs != *last && !matches!(*last, VoiceStatus::Error(_)) {
+                        *last = vs.clone();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if changed {
                     (callbacks.send_control)(OverlayServerPacket::VoiceStatus(vs));
                 }
             }
         }
 
+        if now.saturating_duration_since(last_source_poll) >= SOURCE_POLL_INTERVAL {
+            last_source_poll = now;
+            if let Ok(sources) =
+                enumerate_enriched_sources(&mut backends, &display_mode, max_atlas_res, &mut source_ids)
+            {
+                let ids: Vec<CaptureSourceId> =
+                    sources.infos.iter().map(|source| source.id).collect();
+                if ids != last_source_ids {
+                    let relevant_change = active_layout.as_ref().is_some_and(|layout| {
+                        layout.tiles.iter().any(|tile| {
+                            last_source_ids.contains(&tile.source_id)
+                                != ids.contains(&tile.source_id)
+                        })
+                    });
+                    last_source_ids = ids;
+                    (callbacks.send_control)(OverlayServerPacket::AvailableSources(
+                        sources.infos,
+                    ));
+                    if relevant_change
+                        && streaming_active
+                        && let Some(layout) = active_layout.as_ref()
+                    {
+                        let tiles: Vec<(OverlayId, CaptureSourceId)> = layout
+                            .tiles
+                            .iter()
+                            .map(|tile| (tile.overlay_id, tile.source_id))
+                            .collect();
+                        if !tiles.is_empty()
+                            && let Err(e) = reconfigure_pipeline(
+                                &tiles,
+                                max_atlas_res,
+                                max_fps,
+                                bitrate_bps,
+                                codec,
+                                &display_mode,
+                                &mut source_ids,
+                                &mut packer,
+                                &mut pacer,
+                                &mut backends,
+                                &mut active_layout,
+                                &mut last_csd,
+                                &callbacks,
+                            )
+                        {
+                            let msg =
+                                format!("Overlay source-change reconfigure failed: {e:#}");
+                            error!("{msg}");
+                            (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                            clear_pipeline(
+                                &mut backends,
+                                &mut active_layout,
+                                &mut streaming_active,
+                                &mut has_captured_frame,
+                                &mut last_csd,
+                            );
+                        } else {
+                            has_captured_frame = false;
+                        }
+                    }
+                }
+            }
+        }
+
         if !streaming_active {
-            continue;
+            if let (Some(tiles), Some(retry_deadline)) = (retry_tiles.clone(), retry_at)
+                && Instant::now() >= retry_deadline
+            {
+                retry_at = None;
+                match reconfigure_pipeline(
+                    &tiles,
+                    max_atlas_res,
+                    max_fps,
+                    bitrate_bps,
+                    codec,
+                    &display_mode,
+                    &mut source_ids,
+                    &mut packer,
+                    &mut pacer,
+                    &mut backends,
+                    &mut active_layout,
+                    &mut last_csd,
+                    &callbacks,
+                ) {
+                    Ok(()) => {
+                        streaming_active = true;
+                        has_captured_frame = false;
+                        retry_tiles = None;
+                        retry_attempts = 0;
+                        pacer.request_idr();
+                        info!("Overlay pipeline recovered after runtime failure");
+                    }
+                    Err(e) => {
+                        let msg = format!("Overlay pipeline recovery failed: {e:#}");
+                        error!("{msg}");
+                        retry_attempts = retry_attempts.saturating_add(1);
+                        if retry_attempts >= MAX_RUNTIME_RETRIES {
+                            (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                            retry_tiles = None;
+                        } else {
+                            retry_at =
+                                Some(Instant::now() + runtime_retry_backoff(retry_attempts));
+                        }
+                        clear_pipeline(
+                            &mut backends,
+                            &mut active_layout,
+                            &mut streaming_active,
+                            &mut has_captured_frame,
+                            &mut last_csd,
+                        );
+                    }
+                }
+            }
+            if !streaming_active {
+                continue;
+            }
         }
 
         let Some(layout) = &active_layout else {
@@ -727,7 +1004,29 @@ fn run_worker(
             Err(e) => {
                 let msg = format!("Overlay capture failed: {e:#}");
                 error!("{msg}");
-                (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                retry_tiles = Some(
+                    layout
+                        .tiles
+                        .iter()
+                        .map(|tile| (tile.overlay_id, tile.source_id))
+                        .collect(),
+                );
+                retry_attempts = retry_attempts.saturating_add(1);
+                if retry_attempts >= MAX_RUNTIME_RETRIES {
+                    (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                    retry_tiles = None;
+                    retry_at = None;
+                } else {
+                    retry_at = Some(Instant::now() + runtime_retry_backoff(retry_attempts));
+                    warn!("Overlay capture failed; retry {retry_attempts}/{MAX_RUNTIME_RETRIES} scheduled");
+                }
+                clear_pipeline(
+                    &mut backends,
+                    &mut active_layout,
+                    &mut streaming_active,
+                    &mut has_captured_frame,
+                    &mut last_csd,
+                );
                 streaming_active = false;
                 continue;
             }
@@ -738,11 +1037,11 @@ fn run_worker(
         }
 
         if let Some(force_idr) = pacer.should_encode(Instant::now()) {
-            let tex = backends.capture.atlas_native_texture();
-            if tex.is_null() {
+            let frame = backends.capture.atlas_native_frame();
+            if frame.texture.is_null() {
                 continue;
             }
-            match backends.encoder.encode(tex, force_idr) {
+            match backends.encoder.encode(frame, force_idr) {
                 Ok(Some(frame)) => {
                     if let Some(csd) = frame.csd_0
                         && last_csd.as_ref() != Some(&csd)
@@ -768,7 +1067,29 @@ fn run_worker(
                 Err(e) => {
                     let msg = format!("Overlay encode failed: {e:#}");
                     error!("{msg}");
-                    (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                    retry_tiles = Some(
+                        layout
+                            .tiles
+                            .iter()
+                            .map(|tile| (tile.overlay_id, tile.source_id))
+                            .collect(),
+                    );
+                    retry_attempts = retry_attempts.saturating_add(1);
+                    if retry_attempts >= MAX_RUNTIME_RETRIES {
+                        (callbacks.send_control)(OverlayServerPacket::Error(msg));
+                        retry_tiles = None;
+                        retry_at = None;
+                    } else {
+                        retry_at = Some(Instant::now() + runtime_retry_backoff(retry_attempts));
+                        warn!("Overlay encode failed; retry {retry_attempts}/{MAX_RUNTIME_RETRIES} scheduled");
+                    }
+                    clear_pipeline(
+                        &mut backends,
+                        &mut active_layout,
+                        &mut streaming_active,
+                        &mut has_captured_frame,
+                        &mut last_csd,
+                    );
                     streaming_active = false;
                 }
             }
@@ -793,19 +1114,37 @@ fn enumerate_enriched_sources(
     backends: &mut PlatformBackends,
     display_mode: &DisplayModeController,
     max_atlas_res: UVec2,
-) -> Result<Vec<CaptureSourceInfo>> {
-    let mut sources = backends.capture.enumerate_sources()?;
-    for src in &mut sources {
-        src.scale_state = match &src.id {
-            CaptureSourceId::Monitor { device_name, .. } => {
+    ids: &mut SourceIdRegistry,
+) -> Result<EnumeratedSources> {
+    let sources = backends.capture.enumerate_sources()?;
+    let assigned = ids.assign(&sources);
+    let mut infos = Vec::with_capacity(sources.len());
+    let mut keys = HashMap::with_capacity(sources.len());
+    for src in sources {
+        let id = assigned[&src.key];
+        let kind = match &src.key {
+            CaptureSourceKey::Monitor { .. } => CaptureSourceKind::Monitor,
+            CaptureSourceKey::Window { .. } => CaptureSourceKind::Window,
+        };
+        let scale_state = match &src.key {
+            CaptureSourceKey::Monitor { device_name } => {
                 display_mode.monitor_scale_state(device_name, max_atlas_res)
             }
-            CaptureSourceId::Window { hwnd } => {
+            CaptureSourceKey::Window { hwnd } => {
                 display_mode.window_scale_state(*hwnd, max_atlas_res)
             }
         };
+        keys.insert(id, src.key);
+        infos.push(CaptureSourceInfo {
+            id,
+            kind,
+            title: src.title,
+            resolution: src.resolution,
+            is_primary: src.is_primary,
+            scale_state,
+        });
     }
-    Ok(sources)
+    Ok(EnumeratedSources { infos, keys })
 }
 
 /// After a monitor or window scale changed: publish new sources and re-create the capture
@@ -817,6 +1156,7 @@ fn refresh_after_display_change(
     bitrate_bps: u32,
     codec: CodecType,
     display_mode: &DisplayModeController,
+    ids: &mut SourceIdRegistry,
     packer: &mut AtlasPacker,
     pacer: &mut FramePacer,
     backends: &mut PlatformBackends,
@@ -826,8 +1166,10 @@ fn refresh_after_display_change(
     last_csd: &mut Option<Vec<u8>>,
     callbacks: &OverlayServerCallbacks,
 ) {
-    if let Ok(sources) = enumerate_enriched_sources(backends, display_mode, max_atlas_res) {
-        (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources));
+    if let Ok(sources) =
+        enumerate_enriched_sources(backends, display_mode, max_atlas_res, ids)
+    {
+        (callbacks.send_control)(OverlayServerPacket::AvailableSources(sources.infos));
     }
     let Some(existing) = active_layout.as_ref() else {
         return;
@@ -835,7 +1177,7 @@ fn refresh_after_display_change(
     let tiles: Vec<(OverlayId, CaptureSourceId)> = existing
         .tiles
         .iter()
-        .map(|t| (t.overlay_id, t.source_id.clone()))
+        .map(|t| (t.overlay_id, t.source_id))
         .collect();
     if tiles.is_empty() {
         return;
@@ -846,6 +1188,8 @@ fn refresh_after_display_change(
         max_fps,
         bitrate_bps,
         codec,
+        display_mode,
+        ids,
         packer,
         pacer,
         backends,
@@ -889,6 +1233,8 @@ fn reconfigure_pipeline(
     max_fps: u32,
     bitrate_bps: u32,
     codec: CodecType,
+    display_mode: &DisplayModeController,
+    ids: &mut SourceIdRegistry,
     packer: &mut AtlasPacker,
     pacer: &mut FramePacer,
     backends: &mut PlatformBackends,
@@ -896,21 +1242,25 @@ fn reconfigure_pipeline(
     last_csd: &mut Option<Vec<u8>>,
     callbacks: &OverlayServerCallbacks,
 ) -> Result<()> {
-    let available = backends.capture.enumerate_sources()?;
+    let available =
+        enumerate_enriched_sources(backends, display_mode, max_atlas_res, ids)?;
     let mut tile_inputs = Vec::with_capacity(requested_tiles.len());
     for (overlay_id, src_id) in requested_tiles {
-        let info = available
+        let resolution = available
+            .infos
             .iter()
-            .find(|s| &s.id == src_id)
-            .ok_or_else(|| alvr_common::anyhow::anyhow!("Capture source {src_id:?} not found"))?;
-        tile_inputs.push((*overlay_id, src_id.clone(), info.resolution));
+            .find(|source| &source.id == src_id)
+            .map_or(PLACEHOLDER_TILE_RESOLUTION, |source| source.resolution);
+        tile_inputs.push((*overlay_id, *src_id, resolution));
     }
 
     let layout = packer.pack(&tile_inputs, max_atlas_res)?;
-    backends.capture.configure_atlas(&layout)?;
+    backends
+        .capture
+        .configure_atlas(&layout, &available.keys)?;
 
     backends.encoder.reconfigure(
-        backends.capture.native_device(),
+        backends.capture.atlas_native_frame(),
         layout.atlas_resolution,
         codec,
         max_fps,
@@ -939,26 +1289,32 @@ fn reconfigure_pipeline(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::traits::{EncodedOverlayFrame, NotificationBackend, SystemStatusBackend};
+    use crate::traits::{
+        EncodedOverlayFrame, NativeFrame, NotificationBackend, SystemStatusBackend,
+    };
     use alvr_common::anyhow::bail;
     use alvr_overlay_protocol::{
-        AudioDeviceVolume, CaptureSourceInfo, HostNotification, HostSystemStatus,
+        AudioDeviceVolume, HostNotification, HostSystemStatus,
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     struct MockCapture {
-        sources: Arc<Mutex<Vec<CaptureSourceInfo>>>,
+        sources: Arc<Mutex<Vec<PlatformCaptureSource>>>,
         clear_count: Arc<AtomicUsize>,
         acquire_count: Arc<AtomicUsize>,
         active: Arc<AtomicBool>,
     }
 
     impl CaptureBackend for MockCapture {
-        fn enumerate_sources(&mut self) -> Result<Vec<CaptureSourceInfo>> {
+        fn enumerate_sources(&mut self) -> Result<Vec<PlatformCaptureSource>> {
             Ok(self.sources.lock().clone())
         }
 
-        fn configure_atlas(&mut self, _layout: &AtlasLayout) -> Result<()> {
+        fn configure_atlas(
+            &mut self,
+            _layout: &AtlasLayout,
+            _source_keys: &HashMap<CaptureSourceId, CaptureSourceKey>,
+        ) -> Result<()> {
             self.active.store(true, Ordering::SeqCst);
             Ok(())
         }
@@ -974,15 +1330,14 @@ mod tests {
             Ok(true)
         }
 
-        fn atlas_native_texture(&self) -> *mut std::ffi::c_void {
-            1usize as *mut std::ffi::c_void
+        fn atlas_native_frame(&self) -> NativeFrame {
+            NativeFrame {
+                texture: 1usize as *mut std::ffi::c_void,
+                device: 1usize as *mut std::ffi::c_void,
+            }
         }
 
-        fn native_device(&self) -> *mut std::ffi::c_void {
-            1usize as *mut std::ffi::c_void
-        }
-
-        fn source_desktop_rect(&self, _source: &CaptureSourceId) -> Option<(i32, i32, u32, u32)> {
+        fn source_desktop_rect(&self, _source: &CaptureSourceKey) -> Option<(i32, i32, u32, u32)> {
             Some((0, 0, 1920, 1080))
         }
     }
@@ -996,7 +1351,7 @@ mod tests {
     impl EncoderBackend for MockEncoder {
         fn reconfigure(
             &mut self,
-            _native_device: *mut std::ffi::c_void,
+            _frame: NativeFrame,
             _resolution: UVec2,
             _codec: CodecType,
             _max_fps: u32,
@@ -1012,7 +1367,7 @@ mod tests {
 
         fn encode(
             &mut self,
-            _native_texture: *mut std::ffi::c_void,
+            _frame: NativeFrame,
             force_idr: bool,
         ) -> Result<Option<EncodedOverlayFrame>> {
             if !self.initialized.load(Ordering::SeqCst) {
@@ -1064,17 +1419,23 @@ mod tests {
         }
     }
 
-    fn monitor_src(idx: u32) -> CaptureSourceInfo {
-        CaptureSourceInfo {
-            id: CaptureSourceId::Monitor {
-                index: idx,
+    fn monitor_src(idx: u32) -> PlatformCaptureSource {
+        PlatformCaptureSource {
+            key: CaptureSourceKey::Monitor {
                 device_name: format!(r"\\.\DISPLAY{}", idx + 1),
             },
+            stable_key: format!("monitor\0{}", format!(r"\\.\DISPLAY{}", idx + 1)),
             title: format!("Display {}", idx + 1),
             resolution: UVec2::new(1920, 1080),
             is_primary: idx == 0,
-            scale_state: None,
         }
+    }
+
+    fn monitor_id(idx: u32) -> CaptureSourceId {
+        CaptureSourceId(stable_hash_id(&format!(
+            "monitor\0{}",
+            format!(r"\\.\DISPLAY{}", idx + 1)
+        )))
     }
 
     #[test]
@@ -1118,13 +1479,14 @@ mod tests {
                         encode_while_uninit: uninit_c,
                     }),
                     input: Box::new(DummyInput),
+                    input_relay: None,
                     system: Box::new(DummySystem),
                     notifications: Box::new(DummyNotif),
                 })
             },
         );
 
-        let mon0 = monitor_src(0).id;
+        let mon0 = monitor_id(0);
         rt.handle_client_packet(OverlayClientPacket::SetActiveTiles {
             tiles: vec![(OverlayId(1), mon0.clone())],
             max_atlas_resolution: UVec2::new(2560, 1440),
@@ -1204,6 +1566,7 @@ mod tests {
                         encode_while_uninit: Arc::new(AtomicUsize::new(0)),
                     }),
                     input: Box::new(DummyInput),
+                    input_relay: None,
                     system: Box::new(DummySystem),
                     notifications: Box::new(DummyNotif),
                 })
@@ -1218,5 +1581,33 @@ mod tests {
             "must not enter capture loop when no layout is configured"
         );
         drop(rt);
+    }
+
+    #[test]
+    fn source_ids_are_stable_for_monitors_and_fresh_after_window_disappears() {
+        let monitor = monitor_src(0);
+        let mut window = monitor_src(1);
+        window.key = CaptureSourceKey::Window { hwnd: 0x1234 };
+        window.stable_key = "window\0app\0Editor\00x1234".into();
+        window.is_primary = false;
+
+        let mut registry = SourceIdRegistry::default();
+        let first = registry.assign(&[monitor.clone(), window.clone()]);
+        let monitor_id = first[&monitor.key];
+        let first_window_id = first[&window.key];
+
+        let second = registry.assign(std::slice::from_ref(&monitor));
+        assert_eq!(second[&monitor.key], monitor_id);
+
+        let third = registry.assign(&[monitor, window.clone()]);
+        assert_eq!(third[&window.key], first_window_id);
+
+        let mut reused_window = window.clone();
+        reused_window.stable_key = "window\0other\0Editor\00x1234".into();
+        let fourth = registry.assign(std::slice::from_ref(&reused_window));
+        assert_ne!(
+            fourth[&window.key], first_window_id,
+            "a window handle reused by a different window must get a fresh id"
+        );
     }
 }

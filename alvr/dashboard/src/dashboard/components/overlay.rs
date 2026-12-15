@@ -1,12 +1,15 @@
 use alvr_common::{glam::UVec2, parking_lot::Mutex};
 use alvr_gui_common::theme;
-use alvr_overlay_protocol::{OverlayHostConfig, VoiceLanguage, VoiceModelId};
+use alvr_overlay_protocol::{VoiceLanguage, VoiceModelId};
 use alvr_overlay_server::{
     display_mode::{
         HigherResolutionAvailability, MonitorDisplayStatus, enumerate_monitor_display_statuses,
         open_nvidia_control_panel,
     },
-    host_config::{host_config_modified_time, load_host_config, save_host_config},
+    host_config::{
+        OverlayHostConfig, host_config_modified_time, save_host_config_changes,
+        try_load_host_config,
+    },
     voice::{
         MicRecorder, delete_model, download_model, is_model_installed, list_input_devices,
         models_root, runtime_label, transcribe_samples,
@@ -44,6 +47,9 @@ const ATLAS_RESOLUTION_PRESETS: [(UVec2, &str); 3] = [
 pub struct OverlayTab {
     config_dir: PathBuf,
     config: OverlayHostConfig,
+    /// Copy last loaded from / written to disk; edits are merged into the latest file so
+    /// server-side changes (for example display-scale state) are never overwritten.
+    base_config: OverlayHostConfig,
     last_mtime: Option<SystemTime>,
     last_reload_check: Instant,
     /// Live per-monitor resolution, scale factor, DPI, and upgrade availability.
@@ -75,13 +81,21 @@ enum ElevatedJobKind {
 impl OverlayTab {
     pub fn new() -> Self {
         let config_dir = crate::get_filesystem_layout().config_dir;
-        let config = load_host_config(&config_dir);
+        let (config, load_error) = match try_load_host_config(&config_dir) {
+            Ok(Some(config)) => (config, None),
+            Ok(None) => (OverlayHostConfig::default(), None),
+            Err(e) => (
+                OverlayHostConfig::default(),
+                Some(format!("Failed to load overlay config: {e:#}")),
+            ),
+        };
         let last_mtime = host_config_modified_time(&config_dir);
         let monitor_statuses =
             enumerate_monitor_display_statuses(&config_dir, config.max_atlas_resolution);
         let mic_devices = list_input_devices();
         Self {
             config_dir,
+            base_config: config.clone(),
             config,
             last_mtime,
             last_reload_check: Instant::now(),
@@ -95,7 +109,7 @@ impl OverlayTab {
                 transcript: None,
                 error: None,
             })),
-            last_error: None,
+            last_error: load_error,
             elevated_helper_launch: Arc::new(Mutex::new(None)),
             elevated_helper_launching: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             elevated_helper_running: false,
@@ -168,19 +182,25 @@ impl OverlayTab {
             if no_uac {
                 // Re-register (one UAC prompt) when the task is missing or the installed copy is
                 // older than this build's helper, then start it through the task without UAC.
-                if !helper_task::is_task_installed()
-                    || helper_task::is_installed_copy_outdated(&executables_dir)
-                {
-                    helper_task::request_install(
-                        &executables_dir,
-                        &config_dir,
-                        &current_user_sid_string()?,
-                    )?;
+                let no_uac_result = (|| {
+                    if !helper_task::is_task_installed()
+                        || helper_task::is_installed_copy_outdated(&executables_dir)
+                    {
+                        helper_task::request_install(
+                            &executables_dir,
+                            &config_dir,
+                            &current_user_sid_string()?,
+                        )?;
+                    }
+                    helper_task::run_task()
+                })();
+                if no_uac_result.is_ok() {
+                    return no_uac_result;
                 }
-                helper_task::run_task()
-            } else {
-                launch_elevated_helper(&executables_dir, &config_dir)
+                // The scheduled task path failed (for example the task was removed while the
+                // dashboard was closed). Fall back to a single direct UAC launch.
             }
+            launch_elevated_helper(&executables_dir, &config_dir)
         });
     }
 
@@ -320,8 +340,10 @@ impl OverlayTab {
     }
 
     fn save(&mut self) {
-        match save_host_config(&self.config_dir, &self.config) {
-            Ok(()) => {
+        match save_host_config_changes(&self.config_dir, &self.base_config, &self.config) {
+            Ok(merged) => {
+                self.config = merged.clone();
+                self.base_config = merged;
                 self.last_mtime = host_config_modified_time(&self.config_dir);
                 self.last_error = None;
             }
@@ -358,7 +380,16 @@ impl OverlayTab {
             let mtime = host_config_modified_time(&self.config_dir);
             if mtime != self.last_mtime {
                 self.last_mtime = mtime;
-                self.config = load_host_config(&self.config_dir);
+                match try_load_host_config(&self.config_dir) {
+                    Ok(config) => {
+                        self.config = config.clone().unwrap_or_default();
+                        self.base_config = self.config.clone();
+                    }
+                    Err(e) => {
+                        self.last_error =
+                            Some(format!("Failed to reload overlay config: {e:#}"));
+                    }
+                }
                 self.refresh_monitor_statuses();
             }
         }

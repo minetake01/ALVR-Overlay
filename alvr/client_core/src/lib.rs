@@ -14,6 +14,8 @@ mod storage;
 
 #[cfg(target_os = "android")]
 mod audio;
+#[cfg(target_os = "android")]
+pub use audio::AaudioOutput;
 
 pub mod video_decoder;
 
@@ -26,10 +28,11 @@ use alvr_common::{
 use alvr_overlay_protocol::{OverlayClientPacket, OverlayServerPacket};
 use alvr_packets::{
     BatteryInfo, ButtonEntry, ClientControlPacket, ClientStreamConfig, RealTimeConfig, TrackingData,
+    StreamMetricsSnapshot,
 };
 use alvr_session::CodecType;
 use alvr_system_info::Platform;
-use connection::{ConnectionContext, DecoderCallback};
+use connection::{ConnectionContext, DecoderCallback, OverlayDecoderCallback};
 use std::{
     collections::{HashSet, VecDeque},
     sync::Arc,
@@ -57,6 +60,7 @@ pub enum ClientCoreEvent {
         config_nal: Vec<u8>,
     },
     RealTimeConfig(RealTimeConfig),
+    StreamMetrics(StreamMetricsSnapshot),
     Overlay(OverlayServerPacket),
 }
 
@@ -259,7 +263,15 @@ impl ClientCoreContext {
         }
     }
 
-    pub fn set_overlay_decoder_input_callback(&self, callback: Box<DecoderCallback>) {
+    pub fn set_metrics_interval_ms(&self, ms: u32) {
+        if let Some(sender) = &mut *self.connection_context.control_sender.lock() {
+            sender
+                .send_header(&ClientControlPacket::SetMetricsIntervalMs(ms))
+                .ok();
+        }
+    }
+
+    pub fn set_overlay_decoder_input_callback(&self, callback: Box<OverlayDecoderCallback>) {
         *self.connection_context.overlay_decoder_callback.lock() = Some(callback);
         self.send_overlay_packet(OverlayClientPacket::RequestIdr);
     }

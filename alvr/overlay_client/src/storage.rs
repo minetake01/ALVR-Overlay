@@ -1,12 +1,96 @@
-use crate::ui_widgets::{GlobalOverlayPrefs, PanelUiExtras};
-use alvr_common::{error, info};
-use alvr_overlay_protocol::{OverlayId, OverlayPanelConfig};
-use serde::{Deserialize, Serialize};
-use std::{collections::HashMap, fs, path::Path};
+use crate::model::OverlayPanelConfig;
+use crate::prefs::{GlobalOverlayPrefs, PanelUiExtras};
+use alvr_common::{error, info, warn};
+use alvr_overlay_protocol::OverlayId;
+use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize};
+use std::{
+    collections::HashMap,
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 const LAYOUT_FILENAME: &str = "overlay_layout.json";
 const PREFS_FILENAME: &str = "overlay_prefs.json";
+const STORAGE_VERSION: u32 = 1;
 pub const LAYOUT_SLOT_COUNT: usize = 4;
+
+#[derive(Serialize, Deserialize)]
+struct Versioned<T> {
+    #[serde(default)]
+    version: u32,
+    #[serde(flatten)]
+    data: T,
+}
+
+fn save_json<T: Serialize>(
+    dir: &Path,
+    filename: &str,
+    value: &T,
+    what: &str,
+) -> Result<(), String> {
+    if let Err(e) = fs::create_dir_all(dir) {
+        let msg = format!("Failed to create {what} dir: {e}");
+        error!("{msg}");
+        return Err(msg);
+    }
+    let path = dir.join(filename);
+    let payload = Versioned {
+        version: STORAGE_VERSION,
+        data: value,
+    };
+    let json = serde_json::to_string_pretty(&payload).map_err(|e| {
+        let msg = format!("Failed to serialize {what}: {e}");
+        error!("{msg}");
+        msg
+    })?;
+    let tmp = path.with_extension("json.tmp");
+    if let Err(e) = fs::write(&tmp, json) {
+        let _ = fs::remove_file(&tmp);
+        let msg = format!("Failed to write {what} to {}: {e}", tmp.display());
+        error!("{msg}");
+        return Err(msg);
+    }
+    if let Err(e) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        let msg = format!("Failed to replace {what} {}: {e}", path.display());
+        error!("{msg}");
+        return Err(msg);
+    }
+    Ok(())
+}
+
+fn load_json<T: DeserializeOwned>(
+    dir: &Path,
+    filename: &str,
+    what: &str,
+) -> Result<Option<T>, String> {
+    let path: PathBuf = dir.join(filename);
+    let content = match fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            let msg = format!("Failed to read {what} {}: {e}", path.display());
+            error!("{msg}");
+            return Err(msg);
+        }
+    };
+    let stored: Versioned<T> = serde_json::from_str(&content).map_err(|e| {
+        let msg = format!("Failed to parse {what} {}: {e}", path.display());
+        error!("{msg}");
+        msg
+    })?;
+    if stored.version > STORAGE_VERSION {
+        warn!(
+            "{what} {} was written by a newer version ({} > {})",
+            path.display(),
+            stored.version,
+            STORAGE_VERSION
+        );
+    }
+    Ok(Some(stored.data))
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SavedPanelEntry {
@@ -84,78 +168,29 @@ impl LayoutStore {
 /// Persists multi-slot layout presets (panel transforms, shapes, sizes, opacities, and extras) to
 /// `dir/overlay_layout.json`.
 pub fn save_layout_store(dir: &Path, store: &LayoutStore) -> Result<(), String> {
-    if let Err(e) = fs::create_dir_all(dir) {
-        let msg = format!("Failed to create overlay layout dir: {e}");
-        error!("{msg}");
-        return Err(msg);
-    }
-    let path = dir.join(LAYOUT_FILENAME);
-    let json = serde_json::to_string_pretty(store).map_err(|e| {
-        let msg = format!("Failed to serialize overlay layouts: {e}");
-        error!("{msg}");
-        msg
-    })?;
-    fs::write(&path, json).map_err(|e| {
-        let msg = format!("Failed to write overlay layouts to {}: {e}", path.display());
-        error!("{msg}");
-        msg
-    })?;
+    save_json(dir, LAYOUT_FILENAME, store, "overlay layouts")?;
     info!(
         "Saved overlay layouts (active slot #{}) to {}",
         store.active_slot + 1,
-        path.display()
+        dir.join(LAYOUT_FILENAME).display()
     );
     Ok(())
 }
 
-pub fn load_layout_store(dir: &Path) -> LayoutStore {
-    let path = dir.join(LAYOUT_FILENAME);
-    let Ok(content) = fs::read_to_string(&path) else {
-        return LayoutStore::default();
-    };
-    match serde_json::from_str::<LayoutStore>(&content) {
-        Ok(mut store) => {
-            if store.active_slot >= LAYOUT_SLOT_COUNT {
-                store.active_slot = 0;
-            }
-            store
-        }
-        Err(e) => {
-            error!("Failed to parse overlay layouts {}: {e}", path.display());
-            LayoutStore::default()
-        }
+pub fn load_layout_store(dir: &Path) -> Result<LayoutStore, String> {
+    let mut store = load_json::<LayoutStore>(dir, LAYOUT_FILENAME, "overlay layouts")?
+        .unwrap_or_default();
+    if store.active_slot >= LAYOUT_SLOT_COUNT {
+        store.active_slot = 0;
     }
+    Ok(store)
 }
 
 /// Persists Quest-side overlay preferences to `dir/overlay_prefs.json`.
 pub fn save_prefs(dir: &Path, prefs: &GlobalOverlayPrefs) -> Result<(), String> {
-    if let Err(e) = fs::create_dir_all(dir) {
-        let msg = format!("Failed to create overlay prefs dir: {e}");
-        error!("{msg}");
-        return Err(msg);
-    }
-    let path = dir.join(PREFS_FILENAME);
-    let json = serde_json::to_string_pretty(prefs).map_err(|e| {
-        let msg = format!("Failed to serialize overlay prefs: {e}");
-        error!("{msg}");
-        msg
-    })?;
-    fs::write(&path, json).map_err(|e| {
-        let msg = format!("Failed to write overlay prefs to {}: {e}", path.display());
-        error!("{msg}");
-        msg
-    })?;
-    Ok(())
+    save_json(dir, PREFS_FILENAME, prefs, "overlay prefs")
 }
 
-pub fn load_prefs(dir: &Path) -> Option<GlobalOverlayPrefs> {
-    let path = dir.join(PREFS_FILENAME);
-    let content = fs::read_to_string(&path).ok()?;
-    match serde_json::from_str::<GlobalOverlayPrefs>(&content) {
-        Ok(prefs) => Some(prefs),
-        Err(e) => {
-            error!("Failed to parse overlay prefs {}: {e}", path.display());
-            None
-        }
-    }
+pub fn load_prefs(dir: &Path) -> Result<Option<GlobalOverlayPrefs>, String> {
+    load_json::<GlobalOverlayPrefs>(dir, PREFS_FILENAME, "overlay prefs")
 }

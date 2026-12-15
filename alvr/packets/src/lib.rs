@@ -158,6 +158,23 @@ pub struct DecoderInitializationConfig {
     pub ext_str: String,
 }
 
+/// Live ALVR pipeline metrics (mirrors ALVR Dashboard Statistics). These describe the main
+/// streaming video pipeline, not the auxiliary desktop-overlay video stream.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+pub struct StreamMetricsSnapshot {
+    pub client_fps: f32,
+    pub server_fps: f32,
+    pub total_latency_ms: f32,
+    pub game_latency_ms: f32,
+    pub encode_latency_ms: f32,
+    pub network_latency_ms: f32,
+    pub decode_latency_ms: f32,
+    pub client_compositor_ms: f32,
+    pub video_bitrate_mbps: f32,
+    pub throughput_mbps: f32,
+    pub video_packets_per_sec: u32,
+}
+
 #[derive(Serialize, Deserialize)]
 pub enum ServerControlPacket {
     StartStream,
@@ -165,6 +182,7 @@ pub enum ServerControlPacket {
     Restarting,
     KeepAlive,
     RealTimeConfig(RealTimeConfig),
+    StreamMetrics(StreamMetricsSnapshot),
     Overlay(OverlayServerPacket),
     Reserved(String),
     ReservedBuffer(Vec<u8>),
@@ -208,6 +226,7 @@ pub enum ClientControlPacket {
         message: String,
     },
     ProximityState(bool),
+    SetMetricsIntervalMs(u32),
     Overlay(OverlayClientPacket),
     Reserved(String),
     ReservedBuffer(Vec<u8>),

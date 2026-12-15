@@ -20,16 +20,17 @@
 use alvr_common::{
     anyhow::{Context, Result, anyhow, bail},
     parking_lot::Mutex,
+    warn,
 };
-use alvr_overlay_protocol::{
-    OverlayHostConfig, VoiceLanguage, VoiceModelId, VoiceStatus,
-};
+use crate::host_config::OverlayHostConfig;
+use alvr_overlay_protocol::{VoiceLanguage, VoiceModelId, VoiceStatus};
 use cpal::{
     Sample, SampleFormat,
     traits::{DeviceTrait, HostTrait, StreamTrait},
 };
 use flate2::read::GzDecoder;
 use libloading::Library;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     ffi::{CStr, CString, c_char, c_int, c_void},
@@ -210,7 +211,7 @@ fn model_url(spec: &ModelSpec) -> String {
 // ---------------------------------------------------------------------------------------------
 
 pub fn models_root(config_dir: &Path) -> PathBuf {
-    config_dir.join("overlay_models")
+    config_dir.join(alvr_filesystem::OVERLAY_VOICE_MODELS_DIR)
 }
 
 fn model_path(config_dir: &Path, model: VoiceModelId) -> PathBuf {
@@ -318,10 +319,77 @@ pub fn is_model_installed(config_dir: &Path, model: VoiceModelId) -> bool {
     is_runtime_installed(config_dir) && is_model_file_present(config_dir, model)
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug)]
+struct VoiceDownloadState {
+    model: VoiceModelId,
+    progress: f32,
+    pid: u32,
+}
+
+fn download_state_path(config_dir: &Path) -> PathBuf {
+    config_dir.join(alvr_filesystem::OVERLAY_VOICE_DOWNLOAD_FILE)
+}
+
+fn write_download_state(config_dir: &Path, state: Option<&VoiceDownloadState>) -> Result<()> {
+    let path = download_state_path(config_dir);
+    match state {
+        Some(state) => {
+            fs::create_dir_all(config_dir)?;
+            let tmp = config_dir.join(format!("{}.tmp", alvr_filesystem::OVERLAY_VOICE_DOWNLOAD_FILE));
+            fs::write(&tmp, serde_json::to_vec(state)?)?;
+            fs::rename(&tmp, path)?;
+        }
+        None => {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn process_is_running(pid: u32) -> bool {
+    use windows::Win32::{
+        Foundation::CloseHandle,
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+    };
+    unsafe {
+        match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+            Ok(handle) => {
+                let _ = CloseHandle(handle);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn process_is_running(pid: u32) -> bool {
+    pid == std::process::id() || std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn active_download_state(config_dir: &Path) -> Option<VoiceDownloadState> {
+    let path = download_state_path(config_dir);
+    let text = fs::read_to_string(&path).ok()?;
+    match serde_json::from_str::<VoiceDownloadState>(&text) {
+        Ok(state) if process_is_running(state.pid) => Some(state),
+        Ok(_) | Err(_) => {
+            let _ = fs::remove_file(path);
+            None
+        }
+    }
+}
+
 /// Computes the ready/idle status from local disk state only (zero network, zero downloads).
 pub fn idle_status_for_config(config_dir: &Path, cfg: &OverlayHostConfig) -> VoiceStatus {
     if !cfg.voice_enabled {
         return VoiceStatus::Disabled;
+    }
+    if let Some(download) = active_download_state(config_dir) {
+        return VoiceStatus::Downloading {
+            model: download.model,
+            progress: download.progress,
+        };
     }
     match cfg.voice_model {
         Some(model) if is_model_installed(config_dir, model) => VoiceStatus::Idle { model },
@@ -527,18 +595,61 @@ pub fn download_model(
     model: VoiceModelId,
     on_progress: impl Fn(f32, &str),
 ) -> Result<()> {
-    ensure_runtime(config_dir, &on_progress)?;
-    if is_model_file_present(config_dir, model) {
-        return Ok(());
+    use std::cell::Cell;
+
+    let pid = std::process::id();
+    let initial_state = VoiceDownloadState {
+        model,
+        progress: 0.0,
+        pid,
+    };
+    if let Err(e) = write_download_state(config_dir, Some(&initial_state)) {
+        warn!("Failed to publish voice download progress: {e:#}");
     }
-    let spec = model_spec(model);
-    download_verified(
-        &model_url(&spec),
-        &model_path(config_dir, model),
-        spec.sha256,
-        &on_progress,
-        &format!("Downloading {}...", model.display_name()),
-    )
+
+    let last_progress = Cell::new(f32::NAN);
+    let last_write = Cell::new(None::<Instant>);
+    let report = |progress: f32, stage: &str| {
+        let previous = last_progress.get();
+        let should_write = previous.is_nan()
+            || (progress - previous).abs() >= 0.01
+            || progress < 0.0
+            || last_write
+                .get()
+                .is_none_or(|instant| instant.elapsed() >= Duration::from_millis(500));
+        if should_write {
+            last_progress.set(progress);
+            last_write.set(Some(Instant::now()));
+            let state = VoiceDownloadState {
+                model,
+                progress,
+                pid,
+            };
+            if let Err(e) = write_download_state(config_dir, Some(&state)) {
+                warn!("Failed to publish voice download progress: {e:#}");
+            }
+        }
+        on_progress(progress, stage);
+    };
+
+    let result = (|| {
+        ensure_runtime(config_dir, &report)?;
+        if is_model_file_present(config_dir, model) {
+            return Ok(());
+        }
+        let spec = model_spec(model);
+        download_verified(
+            &model_url(&spec),
+            &model_path(config_dir, model),
+            spec.sha256,
+            &report,
+            &format!("Downloading {}...", model.display_name()),
+        )
+    })();
+    if let Err(e) = write_download_state(config_dir, None) {
+        warn!("Failed to clear voice download progress: {e:#}");
+    }
+    result
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1365,6 +1476,37 @@ mod tests {
             idle_status_for_config(&dir, &enabled_cfg),
             VoiceStatus::NeedsModel
         );
+    }
+
+    #[test]
+    fn active_download_state_is_reported_as_downloading() {
+        let dir = std::env::temp_dir().join(format!(
+            "alvr_voice_download_state_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cfg = OverlayHostConfig {
+            voice_enabled: true,
+            ..Default::default()
+        };
+        assert_eq!(idle_status_for_config(&dir, &cfg), VoiceStatus::NeedsModel);
+
+        let state = VoiceDownloadState {
+            model: VoiceModelId::WhisperSmall,
+            progress: 0.42,
+            pid: std::process::id(),
+        };
+        write_download_state(&dir, Some(&state)).unwrap();
+        assert_eq!(
+            idle_status_for_config(&dir, &cfg),
+            VoiceStatus::Downloading {
+                model: VoiceModelId::WhisperSmall,
+                progress: 0.42,
+            }
+        );
+        write_download_state(&dir, None).unwrap();
+        assert_eq!(idle_status_for_config(&dir, &cfg), VoiceStatus::NeedsModel);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

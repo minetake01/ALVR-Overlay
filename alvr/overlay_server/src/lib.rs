@@ -22,29 +22,37 @@ use std::path::PathBuf;
 pub fn start_default_runtime(
     codec: CodecType,
     config_dir: PathBuf,
+    executables_dir: PathBuf,
     callbacks: OverlayServerCallbacks,
 ) -> OverlayServerRuntime {
-    let dir = config_dir.clone();
+    let config_dir_for_factory = config_dir.clone();
     OverlayServerRuntime::start(codec, config_dir, callbacks, move || {
-        create_platform_backends(dir)
+        create_platform_backends(config_dir_for_factory, executables_dir)
     })
 }
 
 #[cfg(windows)]
-fn create_platform_backends(config_dir: PathBuf) -> Result<PlatformBackends> {
-    // On Windows the config dir is the streamer root, which also holds the executables
-    // (including the opt-in elevated input helper).
+fn create_platform_backends(
+    _config_dir: PathBuf,
+    executables_dir: PathBuf,
+) -> Result<PlatformBackends> {
+    let (input, input_relay) =
+        win32::elevated_input::RelayInputInjector::new_with_control(&executables_dir);
     Ok(PlatformBackends {
         capture: Box::new(win32::capture_dxgi::DxgiCaptureBackend::new()?),
         encoder: Box::new(win32::nvenc::NvencEncoderBackend::new()),
-        input: Box::new(win32::elevated_input::RelayInputInjector::new(&config_dir)),
+        input: Box::new(input),
+        input_relay: Some(Box::new(input_relay)),
         system: Box::new(win32::system::Win32SystemStatusBackend::new()),
         notifications: Box::new(win32::notifications::Win32NotificationBackend::new()),
     })
 }
 
 #[cfg(not(windows))]
-fn create_platform_backends(_config_dir: PathBuf) -> Result<PlatformBackends> {
+fn create_platform_backends(
+    _config_dir: PathBuf,
+    _executables_dir: PathBuf,
+) -> Result<PlatformBackends> {
     alvr_common::anyhow::bail!(
         "Overlay server backend is currently implemented for Windows + NVIDIA NVENC only"
     )
@@ -55,10 +63,11 @@ mod hardware_tests {
     use super::*;
     use crate::{
         atlas::AtlasPacker,
-        traits::{CaptureBackend, EncoderBackend},
+        traits::{CaptureBackend, EncoderBackend, NativeFrame},
     };
     use alvr_common::glam::UVec2;
-    use alvr_overlay_protocol::OverlayId;
+    use alvr_overlay_protocol::{CaptureSourceId, OverlayId};
+    use std::collections::HashMap;
 
     /// Hardware integration smoke test: captures a real desktop monitor via DXGI DD,
     /// blits into the D3D11 atlas on NVIDIA, and encodes a real HEVC IDR frame via NVENC.
@@ -84,15 +93,18 @@ mod hardware_tests {
         );
 
         let mut packer = AtlasPacker::default();
+        let primary_id = CaptureSourceId(1);
+        let mut source_keys = HashMap::new();
+        source_keys.insert(primary_id, primary.key.clone());
         let layout = packer
             .pack(
-                &[(OverlayId(1), primary.id.clone(), primary.resolution)],
+                &[(OverlayId(1), primary_id, primary.resolution)],
                 UVec2::new(2560, 1440),
             )
             .expect("AtlasPacker::pack failed");
 
         capture
-            .configure_atlas(&layout)
+            .configure_atlas(&layout, &source_keys)
             .expect("configure_atlas failed");
 
         // Poll up to 20 times to acquire at least one initial desktop frame.
@@ -111,7 +123,7 @@ mod hardware_tests {
         let mut encoder = win32::nvenc::NvencEncoderBackend::new();
         encoder
             .reconfigure(
-                capture.native_device(),
+                capture.atlas_native_frame(),
                 layout.atlas_resolution,
                 CodecType::Hevc,
                 60,
@@ -120,7 +132,7 @@ mod hardware_tests {
             .expect("NVENC reconfigure failed");
 
         let frame = encoder
-            .encode(capture.atlas_native_texture(), true)
+            .encode(capture.atlas_native_frame(), true)
             .expect("NVENC encode failed")
             .expect("NVENC returned empty packet for forced IDR");
 
@@ -156,7 +168,7 @@ mod hardware_tests {
 
         let capture = win32::capture_dxgi::DxgiCaptureBackend::new()
             .expect("DxgiCaptureBackend::new failed");
-        let dev_ptr = capture.native_device();
+        let dev_ptr = capture.atlas_native_frame().device;
         assert!(!dev_ptr.is_null());
 
         let device: ID3D11Device = unsafe {
@@ -185,11 +197,23 @@ mod hardware_tests {
 
         let mut encoder = win32::nvenc::NvencEncoderBackend::new();
         encoder
-            .reconfigure(dev_ptr, UVec2::new(1920, 1088), CodecType::Hevc, 60, 20_000_000)
+            .reconfigure(
+                capture.atlas_native_frame(),
+                UVec2::new(1920, 1088),
+                CodecType::Hevc,
+                60,
+                20_000_000,
+            )
             .expect("NVENC reconfigure failed");
 
         let frame = encoder
-            .encode(tex.as_raw(), true)
+            .encode(
+                NativeFrame {
+                    texture: tex.as_raw(),
+                    device: dev_ptr,
+                },
+                true,
+            )
             .expect("NVENC encode failed")
             .expect("NVENC returned empty packet");
 

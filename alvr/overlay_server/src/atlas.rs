@@ -265,10 +265,7 @@ mod tests {
     use super::*;
 
     fn monitor(index: u32) -> CaptureSourceId {
-        CaptureSourceId::Monitor {
-            index,
-            device_name: format!(r"\\.\DISPLAY{}", index + 1),
-        }
+        CaptureSourceId(u64::from(index))
     }
 
     #[test]
@@ -302,12 +299,12 @@ mod tests {
                     (OverlayId(2), monitor(1), UVec2::new(1920, 1080)),
                     (
                         OverlayId(3),
-                        CaptureSourceId::Window { hwnd: 10 },
+                        CaptureSourceId(10),
                         UVec2::new(1280, 720),
                     ),
                     (
                         OverlayId(4),
-                        CaptureSourceId::Window { hwnd: 20 },
+                        CaptureSourceId(20),
                         UVec2::new(800, 1000),
                     ),
                 ],
@@ -373,7 +370,7 @@ mod tests {
             .pack(
                 &[(
                     OverlayId(1),
-                    CaptureSourceId::Window { hwnd: 42 },
+                    CaptureSourceId(42),
                     UVec2::new(2000, 120),
                 )],
                 UVec2::new(2560, 1440),

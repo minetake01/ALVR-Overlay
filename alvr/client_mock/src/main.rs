@@ -261,6 +261,7 @@ fn client_thread(
                 }
                 ClientCoreEvent::Haptics { .. }
                 | ClientCoreEvent::RealTimeConfig(_)
+                | ClientCoreEvent::StreamMetrics(_)
                 | ClientCoreEvent::Overlay(_) => (),
             }
 

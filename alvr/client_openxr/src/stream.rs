@@ -17,9 +17,11 @@ use alvr_common::{
     parking_lot::{Mutex, RwLock},
 };
 use alvr_graphics::{GraphicsContext, StreamRenderer, StreamViewParams};
-use alvr_overlay_client::OverlayManager;
+use alvr_overlay_client::{OverlayManager, RenderUiSurface};
 use alvr_overlay_protocol::OverlayServerPacket;
-use alvr_packets::{ClientStreamConfig, RealTimeConfig, TrackingData};
+use alvr_packets::{
+    ClientStreamConfig, RealTimeConfig, StreamMetricsSnapshot, TrackingData,
+};
 use alvr_session::{
     ClientsideFoveationConfig, ClientsideFoveationMode, ClientsidePostProcessingConfig, CodecType,
     MediacodecProperty, PassthroughMode, UpscalingConfig,
@@ -98,10 +100,85 @@ pub struct StreamContext {
     target_view_resolution: UVec2,
     renderer: StreamRenderer,
     decoder: Option<(VideoDecoderConfig, VideoDecoderSource)>,
-    overlay: OpenXrOverlayPipeline,
-    ui_audio: UiAudioPlayer,
-    latest_overlay_poses: Arc<RwLock<(Pose, [Option<Pose>; 2])>>,
+    overlay: OverlaySession,
     use_custom_reprojection: bool,
+}
+
+/// Owns all render-thread overlay state. The generic stream code only asks this session for the
+/// input-thread handles, packets, metrics, layers and encoded UI surfaces.
+struct OverlaySession {
+    pipeline: OpenXrOverlayPipeline,
+    ui_audio: UiAudioPlayer,
+    latest_poses: Arc<RwLock<(Pose, [Option<Pose>; 2])>>,
+}
+
+impl OverlaySession {
+    fn new(
+        xr_session: xr::Session<xr::OpenGlEs>,
+        gfx_ctx: Rc<GraphicsContext>,
+        platform: Platform,
+        decoder_options: Vec<(String, MediacodecProperty)>,
+        force_software_decoder: bool,
+    ) -> Self {
+        Self {
+            pipeline: OpenXrOverlayPipeline::new(
+                xr_session,
+                gfx_ctx,
+                platform,
+                decoder_options,
+                force_software_decoder,
+            ),
+            ui_audio: UiAudioPlayer::new(),
+            latest_poses: Arc::new(RwLock::new((Pose::IDENTITY, [None, None]))),
+        }
+    }
+
+    fn manager(&self) -> Arc<Mutex<OverlayManager>> {
+        self.pipeline.manager()
+    }
+
+    fn audio_handle(&self) -> UiAudioHandle {
+        self.ui_audio.handle()
+    }
+
+    fn poses(&self) -> Arc<RwLock<(Pose, [Option<Pose>; 2])>> {
+        Arc::clone(&self.latest_poses)
+    }
+
+    fn handle_server_packet(
+        &mut self,
+        core_ctx: &Arc<ClientCoreContext>,
+        packet: OverlayServerPacket,
+    ) {
+        let head_pose = self.latest_poses.read().0;
+        self.pipeline
+            .handle_server_packet(core_ctx, packet, head_pose);
+    }
+
+    fn handle_stream_metrics(&mut self, snapshot: StreamMetricsSnapshot) {
+        self.pipeline.handle_stream_metrics(snapshot);
+    }
+
+    fn update_frame(&mut self) -> Vec<RenderUiSurface> {
+        let (head_pose, wrist_poses) = *self.latest_poses.read();
+        self.pipeline
+            .update_frame(head_pose, wrist_poses[0], wrist_poses[1])
+    }
+
+    fn build_layers<'a>(
+        &'a self,
+        stage_space: &'a xr::Space,
+        ui_surfaces: &[RenderUiSurface],
+    ) -> Vec<OverlayLayerItem<'a>> {
+        let (head_pose, wrist_poses) = *self.latest_poses.read();
+        self.pipeline.build_layers(
+            stage_space,
+            head_pose,
+            wrist_poses[0],
+            wrist_poses[1],
+            ui_surfaces,
+        )
+    }
 }
 
 impl StreamContext {
@@ -222,14 +299,13 @@ impl StreamContext {
             xr::ReferenceSpaceType::VIEW,
         ));
 
-        let overlay = OpenXrOverlayPipeline::new(
+        let overlay = OverlaySession::new(
             xr_session.clone(),
             gfx_ctx,
             core_ctx.platform(),
             config.decoder_options.clone(),
             config.force_software_decoder,
         );
-        let ui_audio = UiAudioPlayer::new();
 
         let mut this = StreamContext {
             use_custom_reprojection: core_ctx.platform().is_yvr(),
@@ -250,8 +326,6 @@ impl StreamContext {
             renderer,
             decoder: None,
             overlay,
-            ui_audio,
-            latest_overlay_poses: Arc::new(RwLock::new((Pose::IDENTITY, [None, None]))),
         };
 
         this.update_reference_space();
@@ -297,8 +371,8 @@ impl StreamContext {
             let refresh_rate = self.config.refresh_rate_hint;
             let running = Arc::clone(&self.input_thread_running);
             let overlay_manager = self.overlay.manager();
-            let ui_audio = self.ui_audio.handle();
-            let latest_overlay_poses = Arc::clone(&self.latest_overlay_poses);
+            let ui_audio = self.overlay.audio_handle();
+            let latest_overlay_poses = self.overlay.poses();
             move || {
                 stream_input_loop(
                     &core_ctx,
@@ -354,9 +428,11 @@ impl StreamContext {
     }
 
     pub fn handle_overlay_packet(&mut self, packet: OverlayServerPacket) {
-        let head_pose = self.latest_overlay_poses.read().0;
-        self.overlay
-            .handle_server_packet(&self.core_context, packet, head_pose);
+        self.overlay.handle_server_packet(&self.core_context, packet);
+    }
+
+    pub fn handle_stream_metrics(&mut self, snapshot: StreamMetricsSnapshot) {
+        self.overlay.handle_stream_metrics(snapshot);
     }
 
     pub fn render(
@@ -535,17 +611,10 @@ impl StreamContext {
             clientside_post_processing,
         );
 
-        let (head_pose, wrist_poses) = *self.latest_overlay_poses.read();
-        let ui_surfaces = self
+        let ui_surfaces = self.overlay.update_frame();
+        let overlay_layers = self
             .overlay
-            .update_frame(head_pose, wrist_poses[0], wrist_poses[1]);
-        let overlay_layers = self.overlay.build_layers(
-            &self.stage_reference_space,
-            head_pose,
-            wrist_poses[0],
-            wrist_poses[1],
-            &ui_surfaces,
-        );
+            .build_layers(&self.stage_reference_space, &ui_surfaces);
 
         (layer, overlay_layers, openxr_display_time)
     }
@@ -696,7 +765,7 @@ fn stream_input_loop(
             [overlay_hands[0].wrist_pose, overlay_hands[1].wrist_pose],
         );
 
-        let (filtered_buttons, overlay_packets, feedback_events) = {
+        let (filtered_buttons, overlay_packets, feedback_events, metrics_interval_ms) = {
             let mut mgr = overlay_manager.lock();
             let (filtered, packets) = mgr.update_interaction(
                 Instant::now(),
@@ -705,11 +774,15 @@ fn stream_input_loop(
                 raw_button_entries,
                 interaction::classify_button_hand,
             );
+            let metrics_interval_ms = mgr.take_metrics_interval_request();
             let feedback = mgr.take_feedback();
-            (filtered, packets, feedback)
+            (filtered, packets, feedback, metrics_interval_ms)
         };
         for packet in overlay_packets {
             core_ctx.send_overlay_packet(packet);
+        }
+        if let Some(ms) = metrics_interval_ms {
+            core_ctx.set_metrics_interval_ms(ms);
         }
         if !feedback_events.is_empty() {
             let has_haptics = feedback_events.iter().any(|ev| ev.haptic.is_some());

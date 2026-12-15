@@ -109,18 +109,43 @@ pub fn build_streamer(
 
     let common_flags_ref = &common_flags;
 
-    let maybe_config = if keep_config {
-        fs::read_to_string(build_layout.session()).ok()
+    let preserved_files = if keep_config {
+        [
+            build_layout.session(),
+            build_layout.overlay_host_config(),
+            build_layout.overlay_display_backup(),
+            build_layout.overlay_window_backup(),
+        ]
+        .into_iter()
+        .filter_map(|path| fs::read(&path).ok().map(|bytes| (path, bytes)))
+        .collect::<Vec<_>>()
     } else {
-        None
+        vec![]
     };
+    let models_dir = build_layout.overlay_voice_models_dir();
+    let models_backup = afs::streamer_build_dir()
+        .parent()
+        .unwrap()
+        .join("alvr_streamer_overlay_models_preserve");
+    if keep_config && models_dir.is_dir() {
+        if models_backup.exists() {
+            fs::remove_dir_all(&models_backup).ok();
+        }
+        fs::rename(&models_dir, &models_backup).ok();
+    }
 
     sh.remove_path(afs::streamer_build_dir()).ok();
     sh.create_dir(build_layout.openvr_driver_lib_dir()).unwrap();
     sh.create_dir(&build_layout.executables_dir).unwrap();
 
-    if let Some(config) = maybe_config {
-        fs::write(build_layout.session(), config).ok();
+    for (path, bytes) in preserved_files {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).ok();
+        }
+        fs::write(path, bytes).ok();
+    }
+    if keep_config && models_backup.is_dir() {
+        fs::rename(&models_backup, &models_dir).ok();
     }
 
     if let Some(root) = root {
@@ -189,10 +214,10 @@ pub fn build_streamer(
         .unwrap();
 
         sh.copy_file(
-            artifacts_dir.join(afs::exec_fname("alvr_overlay_input_helper")),
+            artifacts_dir.join(afs::overlay_input_helper_fname()),
             build_layout
                 .executables_dir
-                .join(afs::exec_fname("alvr_overlay_input_helper")),
+                .join(afs::overlay_input_helper_fname()),
         )
         .unwrap();
     }

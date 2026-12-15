@@ -4,7 +4,7 @@ use alvr_common::{
     glam::{Vec2, Vec3},
 };
 use std::f32::consts::TAU;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 /// Signature strong UI ease-out curve: `cubic-bezier(0.23, 1.0, 0.32, 1.0)`.
 ///
@@ -207,6 +207,11 @@ impl MotionChannel {
     pub fn is_visible(&self) -> bool {
         self.raw_progress > 0.005 || self.target_open
     }
+
+    /// Linear (pre-easing) progress in `[0.0, 1.0]`.
+    pub fn raw_progress(&self) -> f32 {
+        self.raw_progress
+    }
 }
 
 /// Applies origin-aware scale, subtle spatial travel, and opacity to a 3D Quad/Panel.
@@ -241,12 +246,25 @@ pub fn apply_origin_motion(
     (pose, size, opacity)
 }
 
-/// Short tactile press scalar (`110 ms` ease-out) for laser reticle feedback.
+/// Short tactile press scalar (`95 ms` in / `120 ms` out ease-out) for laser reticle feedback.
+///
+/// Built on `MotionChannel` so the interruptible timing and easing stay in one place; the reticle
+/// uses the raw (linear-in, ease-out) progress in both directions rather than the open/close
+/// asymmetric curve.
 #[derive(Clone, Copy, Debug)]
 pub struct TactilePress {
-    raw: f32,
-    last_tick: Option<Instant>,
+    channel: MotionChannel,
 }
+
+/// Symmetric short press spec for the reticle; `scale_from`/origin fields are unused because only
+/// the raw progress is read back.
+const TACTILE_PRESS: MotionSpec = MotionSpec {
+    enter_ms: 95,
+    exit_ms: 120,
+    scale_from: 1.0,
+    origin_anchor: Vec2::ZERO,
+    enter_offset_local: Vec3::ZERO,
+};
 
 impl Default for TactilePress {
     fn default() -> Self {
@@ -257,26 +275,13 @@ impl Default for TactilePress {
 impl TactilePress {
     pub fn new() -> Self {
         Self {
-            raw: 0.0,
-            last_tick: None,
+            channel: MotionChannel::new(TACTILE_PRESS),
         }
     }
 
     pub fn update(&mut self, now: Instant, pressed: bool) -> f32 {
-        let dt_ms = self
-            .last_tick
-            .map_or(0.0, |p| now.saturating_duration_since(p).as_secs_f32() * 1000.0)
-            .min(50.0);
-        self.last_tick = Some(now);
-
-        let dur = Duration::from_millis(if pressed { 95 } else { 120 }).as_secs_f32() * 1000.0;
-        let step = dt_ms / dur;
-        self.raw = if pressed {
-            (self.raw + step).min(1.0)
-        } else {
-            (self.raw - step).max(0.0)
-        };
-        ease_out_quintic(self.raw)
+        self.channel.update(now, pressed);
+        ease_out_quintic(self.channel.raw_progress())
     }
 }
 
@@ -424,6 +429,7 @@ impl OneEuroRayFilter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
 
     #[test]
     fn ease_out_starts_fast_and_settles_smoothly_without_overshoot() {
@@ -479,6 +485,28 @@ mod tests {
         assert!((scaled_bottom_y - base_bottom_y).abs() < 1e-5);
         assert_eq!(opac0, 0.0);
         assert!((size0.x - base_size.x * spec.scale_from).abs() < 1e-5);
+    }
+
+    #[test]
+    fn tactile_press_reuses_channel_timing_and_eases_both_directions() {
+        let t0 = Instant::now();
+        let mut press = TactilePress::new();
+        // First update has zero elapsed time: still at 0.
+        assert_eq!(press.update(t0, true), 0.0);
+        let mid = press.update(t0 + Duration::from_millis(47), true);
+        assert!(mid > 0.5 && mid < 1.0, "47ms of 95ms ease-out, got {mid}");
+
+        // Reversing uses the 120ms exit duration from the same progress (no snap).
+        let rev = press.update(t0 + Duration::from_millis(67), false);
+        assert!(rev < mid && rev > 0.0, "smooth reverse, got {rev}");
+
+        // Completes after full exit with <=50ms steps.
+        let mut t = t0 + Duration::from_millis(67);
+        for _ in 0..8 {
+            t += Duration::from_millis(30);
+            press.update(t, false);
+        }
+        assert_eq!(press.update(t, false), 0.0);
     }
 
     #[test]

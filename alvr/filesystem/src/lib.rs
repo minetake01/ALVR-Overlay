@@ -70,6 +70,17 @@ pub fn dashboard_fname() -> &'static str {
     }
 }
 
+pub const OVERLAY_HOST_CONFIG_FILE: &str = "overlay_host_config.json";
+pub const OVERLAY_DISPLAY_BACKUP_FILE: &str = "overlay_display_backup.json";
+pub const OVERLAY_WINDOW_BACKUP_FILE: &str = "overlay_window_backup.json";
+pub const OVERLAY_VOICE_MODELS_DIR: &str = "overlay_models";
+pub const OVERLAY_VOICE_DOWNLOAD_FILE: &str = "overlay_voice_download.json";
+pub const OVERLAY_INPUT_HELPER_NAME: &str = "alvr_overlay_input_helper";
+
+pub fn overlay_input_helper_fname() -> String {
+    exec_fname(OVERLAY_INPUT_HELPER_NAME)
+}
+
 // Layout of the ALVR installation. All paths are absolute
 #[derive(Clone, Default, Debug)]
 pub struct Layout {
@@ -187,6 +198,31 @@ impl Layout {
 
     pub fn session(&self) -> PathBuf {
         self.config_dir.join("session.json")
+    }
+
+    pub fn overlay_host_config(&self) -> PathBuf {
+        self.config_dir.join(OVERLAY_HOST_CONFIG_FILE)
+    }
+
+    pub fn overlay_display_backup(&self) -> PathBuf {
+        self.config_dir.join(OVERLAY_DISPLAY_BACKUP_FILE)
+    }
+
+    pub fn overlay_window_backup(&self) -> PathBuf {
+        self.config_dir.join(OVERLAY_WINDOW_BACKUP_FILE)
+    }
+
+    pub fn overlay_voice_models_dir(&self) -> PathBuf {
+        self.config_dir.join(OVERLAY_VOICE_MODELS_DIR)
+    }
+
+    pub fn overlay_voice_download_file(&self) -> PathBuf {
+        self.config_dir.join(OVERLAY_VOICE_DOWNLOAD_FILE)
+    }
+
+    pub fn overlay_input_helper_exe(&self) -> PathBuf {
+        self.executables_dir
+            .join(overlay_input_helper_fname())
     }
 
     pub fn session_log(&self) -> PathBuf {

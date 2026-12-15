@@ -1,6 +1,6 @@
 use crate::{
     nal::parse_annex_b_frame,
-    traits::{EncodedOverlayFrame, EncoderBackend},
+    traits::{EncodedOverlayFrame, EncoderBackend, NativeFrame},
 };
 use alvr_common::{
     anyhow::{Result, bail},
@@ -95,7 +95,7 @@ impl Drop for NvencEncoderBackend {
 impl EncoderBackend for NvencEncoderBackend {
     fn reconfigure(
         &mut self,
-        native_device: *mut c_void,
+        frame: NativeFrame,
         resolution: UVec2,
         codec: CodecType,
         max_fps: u32,
@@ -114,7 +114,7 @@ impl EncoderBackend for NvencEncoderBackend {
         let mut err_buf = [0 as c_char; 512];
         let handle = unsafe {
             overlay_nvenc_create(
-                native_device,
+                frame.device,
                 resolution.x,
                 resolution.y,
                 codec_id,
@@ -143,7 +143,7 @@ impl EncoderBackend for NvencEncoderBackend {
 
     fn encode(
         &mut self,
-        native_texture: *mut c_void,
+        frame: NativeFrame,
         force_idr: bool,
     ) -> Result<Option<EncodedOverlayFrame>> {
         if self.handle.is_null() {
@@ -156,7 +156,7 @@ impl EncoderBackend for NvencEncoderBackend {
         let status = unsafe {
             overlay_nvenc_encode(
                 self.handle,
-                native_texture,
+                frame.texture,
                 i32::from(force_idr),
                 collect_packet_cb,
                 (&mut encoded_bytes as *mut Vec<u8>).cast(),

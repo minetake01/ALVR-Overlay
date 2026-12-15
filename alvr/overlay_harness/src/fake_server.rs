@@ -2,45 +2,42 @@
 //! packed atlas layout and synthetic status/metrics, so the client UI runs without a connection.
 
 use alvr_common::glam::UVec2;
+use alvr_overlay_server::atlas::AtlasPacker;
 use alvr_overlay_protocol::{
-    AtlasLayout, AtlasRect, AtlasTileLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo,
-    HostNotification, HostSystemStatus, OverlayClientPacket, OverlayServerPacket,
-    StreamMetricsSnapshot,
+    AtlasLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo, HostNotification,
+    HostSystemStatus, OverlayClientPacket, OverlayId, OverlayServerPacket, SharedHostConfig,
 };
-
-pub const ATLAS_PADDING: u32 = 16;
+use alvr_packets::StreamMetricsSnapshot;
 
 pub fn sources() -> Vec<CaptureSourceInfo> {
     vec![
         CaptureSourceInfo {
-            id: CaptureSourceId::Monitor {
-                index: 0,
-                device_name: r"\\.\DISPLAY1".into(),
-            },
+            id: CaptureSourceId(1),
+            kind: alvr_overlay_protocol::CaptureSourceKind::Monitor,
             title: "Display 1".into(),
             resolution: UVec2::new(1920, 1080),
             is_primary: true,
             scale_state: None,
         },
         CaptureSourceInfo {
-            id: CaptureSourceId::Monitor {
-                index: 1,
-                device_name: r"\\.\DISPLAY2".into(),
-            },
+            id: CaptureSourceId(2),
+            kind: alvr_overlay_protocol::CaptureSourceKind::Monitor,
             title: "Display 2".into(),
             resolution: UVec2::new(1280, 1024),
             is_primary: false,
             scale_state: None,
         },
         CaptureSourceInfo {
-            id: CaptureSourceId::Window { hwnd: 0x1001 },
+            id: CaptureSourceId(0x1001),
+            kind: alvr_overlay_protocol::CaptureSourceKind::Window,
             title: "メモ帳 - Notepad".into(),
             resolution: UVec2::new(960, 720),
             is_primary: false,
             scale_state: None,
         },
         CaptureSourceInfo {
-            id: CaptureSourceId::Window { hwnd: 0x1002 },
+            id: CaptureSourceId(0x1002),
+            kind: alvr_overlay_protocol::CaptureSourceKind::Window,
             title: "Visual Studio Code".into(),
             resolution: UVec2::new(1600, 900),
             is_primary: false,
@@ -56,7 +53,8 @@ pub fn source_info(id: &CaptureSourceId) -> Option<CaptureSourceInfo> {
 /// Pointer, key and other client packets seen by the server, kept for the agent to inspect.
 #[derive(Default)]
 pub struct FakeServer {
-    layout_version: u64,
+    packer: AtlasPacker,
+    host_config: alvr_overlay_server::host_config::OverlayHostConfig,
     pub atlas: Option<AtlasLayout>,
     pub streaming: bool,
     pub volume: AudioDeviceVolume,
@@ -73,6 +71,11 @@ impl FakeServer {
                 muted: false,
             },
             metrics_interval: std::time::Duration::from_millis(500),
+            host_config: alvr_overlay_server::host_config::OverlayHostConfig {
+                max_fps: 60,
+                max_atlas_resolution: UVec2::new(2560, 1440),
+                ..Default::default()
+            },
             ..Default::default()
         }
     }
@@ -80,9 +83,15 @@ impl FakeServer {
     /// Packets the real server sends right after the overlay channel opens.
     pub fn initial_packets(&self) -> Vec<OverlayServerPacket> {
         vec![
+            OverlayServerPacket::HostConfig(self.host_config()),
+            OverlayServerPacket::VoiceStatus(alvr_overlay_protocol::VoiceStatus::Disabled),
             OverlayServerPacket::AvailableSources(sources()),
             OverlayServerPacket::SystemStatus(self.system_status()),
         ]
+    }
+
+    pub fn host_config(&self) -> SharedHostConfig {
+        self.host_config.shared()
     }
 
     pub fn system_status(&self) -> HostSystemStatus {
@@ -127,13 +136,57 @@ impl FakeServer {
             OverlayClientPacket::RequestSources => {
                 replies.push(OverlayServerPacket::AvailableSources(sources()));
             }
-            OverlayClientPacket::SetActiveTiles { tiles, .. } => {
-                self.layout_version += 1;
-                let layout = pack_atlas(self.layout_version, tiles);
-                self.atlas = Some(layout.clone());
-                replies.push(OverlayServerPacket::AtlasLayout(layout));
+            OverlayClientPacket::SetActiveTiles {
+                tiles,
+                max_atlas_resolution,
+                ..
+            } => {
+                if tiles.is_empty() {
+                    self.atlas = None;
+                } else {
+                    let mut tile_inputs = Vec::with_capacity(tiles.len());
+                    let mut missing = None;
+                    for (overlay_id, source_id) in tiles {
+                        match source_info(source_id) {
+                            Some(info) => tile_inputs.push((*overlay_id, *source_id, info.resolution)),
+                            None => {
+                                missing = Some(*source_id);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(source_id) = missing {
+                        replies.push(OverlayServerPacket::Error(format!(
+                            "Capture source {source_id:?} not found"
+                        )));
+                    } else if let Ok(layout) =
+                        self.packer.pack(&tile_inputs, *max_atlas_resolution)
+                    {
+                        self.atlas = Some(layout.clone());
+                        replies.push(OverlayServerPacket::AtlasLayout(layout));
+                    }
+                }
             }
-            OverlayClientPacket::SetStreamingActive(active) => self.streaming = *active,
+            OverlayClientPacket::SetStreamingActive(active) => {
+                self.streaming = *active;
+                if *active
+                    && self.atlas.is_none()
+                    && let Some(primary) = sources().into_iter().find(|s| s.is_primary)
+                {
+                    let tile_inputs = [(OverlayId(1), primary.id, primary.resolution)];
+                    if let Ok(layout) = self
+                        .packer
+                        .pack(&tile_inputs, self.host_config.max_atlas_resolution)
+                    {
+                        self.atlas = Some(layout.clone());
+                        replies.push(OverlayServerPacket::AtlasLayout(layout));
+                    }
+                }
+            }
+            OverlayClientPacket::RequestIdr
+            | OverlayClientPacket::Pointer(_)
+            | OverlayClientPacket::Key(_)
+            | OverlayClientPacket::SetHandOverlayCapture { .. } => {}
             OverlayClientPacket::SetMasterVolume { volume, muted } => {
                 self.volume = AudioDeviceVolume {
                     master_volume: *volume,
@@ -141,46 +194,28 @@ impl FakeServer {
                 };
                 replies.push(OverlayServerPacket::SystemStatus(self.system_status()));
             }
-            OverlayClientPacket::SetMetricsIntervalMs(ms) => {
-                self.metrics_interval =
-                    std::time::Duration::from_millis(u64::from((*ms).clamp(100, 5000)));
+            OverlayClientPacket::UpdateSharedHostConfig {
+                max_fps,
+                notifications_enabled,
+            } => {
+                self.host_config.max_fps = *max_fps;
+                self.host_config.notifications_enabled = *notifications_enabled;
+                replies.push(OverlayServerPacket::HostConfig(self.host_config.shared()));
             }
-            _ => (),
+            OverlayClientPacket::VoiceToggle => {
+                replies.push(OverlayServerPacket::Error(
+                    "Voice input is not available in the overlay harness".into(),
+                ));
+            }
+            OverlayClientPacket::AdjustSourceScale { .. }
+            | OverlayClientPacket::RestoreSourceScale { .. } => {
+                replies.push(OverlayServerPacket::Error(
+                    "Display-scale controls are not simulated by the overlay harness".into(),
+                ));
+            }
         }
         self.received.push(packet);
         replies
-    }
-}
-
-/// Packs tiles left to right in one row, like the server's atlas packer does for small counts.
-pub fn pack_atlas(
-    layout_version: u64,
-    tiles: &[(alvr_overlay_protocol::OverlayId, CaptureSourceId)],
-) -> AtlasLayout {
-    let mut x = 0;
-    let mut height = 0;
-    let mut out = vec![];
-    for (overlay_id, source_id) in tiles {
-        let resolution = source_info(source_id).map_or(UVec2::new(1280, 720), |s| s.resolution);
-        out.push(AtlasTileLayout {
-            overlay_id: *overlay_id,
-            source_id: source_id.clone(),
-            atlas_rect: AtlasRect {
-                x,
-                y: 0,
-                width: resolution.x,
-                height: resolution.y,
-            },
-            source_resolution: resolution,
-        });
-        x += resolution.x + ATLAS_PADDING;
-        height = height.max(resolution.y);
-    }
-
-    AtlasLayout {
-        layout_version,
-        atlas_resolution: UVec2::new(x.saturating_sub(ATLAS_PADDING).max(16), height.max(16)),
-        tiles: out,
     }
 }
 
@@ -191,17 +226,23 @@ mod tests {
 
     #[test]
     fn atlas_tiles_do_not_overlap() {
-        let tiles: Vec<_> = sources()
+        let tile_inputs: Vec<_> = sources()
             .into_iter()
             .enumerate()
-            .map(|(i, s)| (OverlayId(i as u32 + 1), s.id))
+            .map(|(i, source)| {
+                (
+                    OverlayId(i as u32 + 1),
+                    source.id,
+                    source.resolution,
+                )
+            })
             .collect();
-        let layout = pack_atlas(1, &tiles);
-        for pair in layout.tiles.windows(2) {
-            assert!(pair[0].atlas_rect.x + pair[0].atlas_rect.width <= pair[1].atlas_rect.x);
-        }
-        let last = layout.tiles.last().unwrap().atlas_rect;
-        assert_eq!(last.x + last.width, layout.atlas_resolution.x);
+        let layout = AtlasPacker::default()
+            .pack(&tile_inputs, UVec2::new(2560, 1440))
+            .unwrap();
+        assert_eq!(layout.tiles.len(), tile_inputs.len());
+        assert!(layout.atlas_resolution.x <= 2560);
+        assert!(layout.atlas_resolution.y <= 1440);
     }
 
     #[test]
