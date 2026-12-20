@@ -796,6 +796,10 @@ pub struct OverlayManager {
     active_ui_slider: [Option<ActiveUiSlider>; 2],
     active_lasers: [Option<LaserVisual>; 2],
     hovered_panel: [Option<(OverlayId, HitResult)>; 2],
+    /// Hand that currently drives each interactive panel's desktop cursor. The first hand whose
+    /// laser reaches a panel owns its cursor; the other hand only takes it over by pressing a
+    /// mouse button, and that press is consumed by the handover.
+    panel_cursor_owner: HashMap<OverlayId, usize>,
     pending_packets: Vec<OverlayClientPacket>,
     pending_feedback: Vec<UiFeedbackEvent>,
     last_hover_feedback: [Option<Instant>; 2],
@@ -939,6 +943,7 @@ impl OverlayManager {
             active_ui_slider: [None; 2],
             active_lasers: [None; 2],
             hovered_panel: [None; 2],
+            panel_cursor_owner: HashMap::new(),
             pending_packets: vec![
                 OverlayClientPacket::RequestSources,
             ],
@@ -1202,6 +1207,7 @@ impl OverlayManager {
         self.panels = panels;
         self.panel_extras = extras;
         self.panel_motion.clear();
+        self.panel_cursor_owner.clear();
         self.close_panel_popovers();
         self.visible = true;
         self.sync_active_tiles();
@@ -1493,6 +1499,7 @@ impl OverlayManager {
             }
             self.hovered_panel = [None; 2];
             self.active_lasers = [None; 2];
+            self.panel_cursor_owner.clear();
         }
         self.update_streaming_state();
     }
@@ -1930,6 +1937,20 @@ impl OverlayManager {
             sort_anchor: SurfaceSortAnchor::OwnPose,
         });
         out
+    }
+
+    /// Resolves which hand drives `panel`'s desktop cursor this frame. The hand that already owns
+    /// it keeps it as long as its laser stays on the panel, so the cursor follows whichever hand
+    /// reached the panel first instead of the hand that moved last. A panel whose owner left is
+    /// claimed by the hand currently on it.
+    fn claim_panel_cursor(&mut self, panel: OverlayId, hand_idx: usize) -> usize {
+        match self.panel_cursor_owner.get(&panel).copied() {
+            Some(owner) if self.hovered_panel[owner].is_some_and(|(id, _)| id == panel) => owner,
+            _ => {
+                self.panel_cursor_owner.insert(panel, hand_idx);
+                hand_idx
+            }
+        }
     }
 
     /// Updates interaction state at `stream_input_loop` cadence and returns:
@@ -2509,6 +2530,12 @@ impl OverlayManager {
                     } else {
                         None
                     };
+                    // Only one hand drives a panel's desktop cursor; see `claim_panel_cursor`.
+                    let cursor_owner = if interactive {
+                        Some(self.claim_panel_cursor(overlay_id, hand_idx))
+                    } else {
+                        None
+                    };
 
                     let move_locked = self.extras_for(overlay_id).move_locked;
                     if hand.grab_held && self.grab.is_none() && !move_locked {
@@ -2533,6 +2560,17 @@ impl OverlayManager {
                             if primary_just_pressed && self.has_panel_popover_open() {
                                 self.close_panel_popovers();
                                 self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
+                            }
+                        } else if cursor_owner != Some(hand_idx) {
+                            // The other hand's laser drives this panel's cursor. Pressing a mouse
+                            // button here is the gesture that hands the cursor over, and that
+                            // press is consumed so it never lands on the desktop as a click.
+                            self.click_anchor[hand_idx] = None;
+                            self.last_sent_panel_uv[hand_idx] = None;
+                            let press = primary_just_pressed
+                                || (secondary_now && !self.prev_secondary[hand_idx]);
+                            if press && self.active_mouse_btn[1 - hand_idx].is_none() {
+                                self.panel_cursor_owner.insert(overlay_id, hand_idx);
                             }
                         } else {
                             // Click-lock micro-drag deadzone: prevents trigger-pull tremor from
@@ -2706,6 +2744,13 @@ impl OverlayManager {
             self.prev_primary[hand_idx] = primary_now;
             self.prev_secondary[hand_idx] = secondary_now;
         }
+
+        // A hand keeps a panel's cursor only while its laser stays on that panel; once it leaves,
+        // the hand still pointing at the panel claims the cursor on the next frame.
+        let hovered_panels = &self.hovered_panel;
+        self.panel_cursor_owner.retain(|id, owner| {
+            hovered_panels[*owner].is_some_and(|(hovered, _)| hovered == *id)
+        });
 
         // Release PanelSettings height anchor once no hand is hovering or dragging on it so the
         // popover catches up to the toolbar's current position.
@@ -3254,6 +3299,7 @@ impl OverlayManager {
                 self.panels.retain(|p| p.id != id);
                 self.panel_extras.remove(&id);
                 self.panel_motion.remove(&id);
+                self.panel_cursor_owner.remove(&id);
                 if self.settings_panel == Some(id) {
                     self.settings_panel = None;
                     self.settings_anchor_height_m = None;
@@ -6388,6 +6434,254 @@ mod tests {
                 .iter()
                 .any(|p| matches!(p, OverlayClientPacket::Pointer(_)))
         );
+    }
+
+    /// Both lasers on one panel must not fight over its desktop cursor: the hand that reached the
+    /// panel first keeps it, and the other hand takes it over only by clicking, with that click
+    /// consumed by the handover instead of reaching the desktop.
+    #[test]
+    fn second_hand_takes_the_panel_cursor_only_by_consuming_its_click() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.prefs.reduced_motion = true;
+        mgr.prefs.pointer_smoothing = 0.0;
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: CaptureSourceId(0),
+                kind: CaptureSourceKind::Monitor,
+                title: "Display 1".into(),
+                resolution: UVec2::new(1920, 1080),
+                is_primary: true,
+                scale_state: None,
+            }]),
+            head,
+        );
+        mgr.toggle_visibility(head);
+        assert_eq!(mgr.panels.len(), 1);
+        let panel_id = mgr.panels[0].id;
+        let panel_pose = mgr.panels[0].local_pose;
+        let panel_size = panel_size_meters(mgr.panels[0].width_meters, UVec2::new(1920, 1080));
+        let world_at = |uv: Vec2| {
+            panel_pose.position
+                + panel_pose.orientation
+                    * Vec3::new(
+                        (uv.x - 0.5) * panel_size.x,
+                        (0.5 - uv.y) * panel_size.y,
+                        0.0,
+                    )
+        };
+        let left_origin = Vec3::new(-0.20, 1.5, -0.2);
+        let right_origin = Vec3::new(0.20, 1.5, -0.2);
+        let aim = |origin: Vec3, uv: Vec2| {
+            let dir = (world_at(uv) - origin).normalize();
+            Pose {
+                position: origin,
+                orientation: Quat::from_rotation_arc(Vec3::NEG_Z, dir),
+            }
+        };
+        let hand = |origin: Vec3, uv: Vec2, primary: bool| HandOverlayInput {
+            aim_pose: Some(aim(origin, uv)),
+            primary_click: primary,
+            primary_trigger: if primary { 1.0 } else { 0.0 },
+            ..Default::default()
+        };
+        let away = HandOverlayInput {
+            aim_pose: Some(Pose {
+                position: left_origin,
+                orientation: Quat::from_rotation_y(std::f32::consts::PI),
+            }),
+            ..Default::default()
+        };
+
+        let moves = |events: &[OverlayPointerEvent]| {
+            events
+                .iter()
+                .filter_map(|e| match e {
+                    OverlayPointerEvent::Move { uv, .. } => Some(*uv),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let buttons = |events: &[OverlayPointerEvent], pressed: bool| {
+            events
+                .iter()
+                .filter(|e| match e {
+                    OverlayPointerEvent::Button { pressed: p, .. } => *p == pressed,
+                    _ => false,
+                })
+                .count()
+        };
+        let assert_uv = |got: Vec2, want: Vec2| {
+            assert!(
+                (got.x - want.x).abs() < 0.02 && (got.y - want.y).abs() < 0.02,
+                "cursor at {got:?}, expected {want:?}"
+            );
+        };
+
+        let t0 = Instant::now();
+        let step = |mgr: &mut OverlayManager, n: u64, hands: [HandOverlayInput; 2]| {
+            let (_, packets) = mgr.update_interaction(
+                t0 + Duration::from_millis(16 * n),
+                head,
+                hands,
+                vec![],
+                |_| None,
+            );
+            packets
+                .into_iter()
+                .filter_map(|p| match p {
+                    OverlayClientPacket::Pointer(event) => Some(event),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        let l1 = Vec2::new(0.30, 0.50);
+        let l2 = Vec2::new(0.35, 0.50);
+        let l3 = Vec2::new(0.40, 0.50);
+        let l4 = Vec2::new(0.45, 0.50);
+        let l5 = Vec2::new(0.50, 0.50);
+        let r1 = Vec2::new(0.70, 0.50);
+        let r2 = Vec2::new(0.72, 0.50);
+        let r3 = Vec2::new(0.75, 0.50);
+        let r4 = Vec2::new(0.78, 0.50);
+
+        // 1. The left laser reaches the panel first and drives the cursor.
+        let events = step(
+            &mut mgr,
+            1,
+            [hand(left_origin, l1, false), HandOverlayInput::default()],
+        );
+        assert_eq!(moves(&events).len(), 1);
+        assert_uv(moves(&events)[0], l1);
+
+        // 2. The right laser joins the same panel; pointing must not steal the cursor.
+        let events = step(
+            &mut mgr,
+            2,
+            [hand(left_origin, l1, false), hand(right_origin, r1, false)],
+        );
+        assert!(
+            events.is_empty(),
+            "the second laser entering must not move the cursor: {events:?}"
+        );
+
+        // 3. The first hand keeps following while the second hand's aim is ignored.
+        let events = step(
+            &mut mgr,
+            3,
+            [hand(left_origin, l2, false), hand(right_origin, r1, false)],
+        );
+        assert_eq!(moves(&events).len(), 1);
+        assert_uv(moves(&events)[0], l2);
+
+        // 4. Clicking with the second hand hands the cursor over and is consumed.
+        let events = step(
+            &mut mgr,
+            4,
+            [hand(left_origin, l2, false), hand(right_origin, r2, true)],
+        );
+        assert!(
+            events.is_empty(),
+            "the handover click must not reach the desktop: {events:?}"
+        );
+        assert_eq!(mgr.panel_cursor_owner.get(&panel_id), Some(&1));
+
+        // 5. From now on the cursor follows the second hand, even while the first hand moves.
+        let events = step(
+            &mut mgr,
+            5,
+            [hand(left_origin, l3, false), hand(right_origin, r2, true)],
+        );
+        assert_eq!(moves(&events).len(), 1);
+        assert_uv(moves(&events)[0], r2);
+
+        // 6. The consumed press also releases without a desktop click.
+        let events = step(
+            &mut mgr,
+            6,
+            [hand(left_origin, l3, false), hand(right_origin, r2, false)],
+        );
+        assert!(
+            events.is_empty(),
+            "the consumed press must not release a desktop button: {events:?}"
+        );
+
+        // 7. The first hand takes the cursor back the same way.
+        let events = step(
+            &mut mgr,
+            7,
+            [hand(left_origin, l3, true), hand(right_origin, r2, false)],
+        );
+        assert!(
+            events.is_empty(),
+            "the handover click must not reach the desktop: {events:?}"
+        );
+        let events = step(
+            &mut mgr,
+            8,
+            [hand(left_origin, l4, true), hand(right_origin, r3, false)],
+        );
+        assert_eq!(moves(&events).len(), 1);
+        assert_uv(moves(&events)[0], l4);
+        let events = step(
+            &mut mgr,
+            9,
+            [hand(left_origin, l4, false), hand(right_origin, r3, false)],
+        );
+        assert!(events.is_empty(), "{events:?}");
+
+        // 8. While the owning hand holds a button (dragging), the other hand cannot steal it.
+        let events = step(
+            &mut mgr,
+            10,
+            [hand(left_origin, l4, true), hand(right_origin, r3, false)],
+        );
+        assert_eq!(buttons(&events, true), 1, "owning hand must click: {events:?}");
+        let events = step(
+            &mut mgr,
+            11,
+            [hand(left_origin, l4, true), hand(right_origin, r3, true)],
+        );
+        assert!(
+            events.is_empty(),
+            "the other hand must neither click nor steal mid-drag: {events:?}"
+        );
+        assert_eq!(mgr.panel_cursor_owner.get(&panel_id), Some(&0));
+        let events = step(
+            &mut mgr,
+            12,
+            [hand(left_origin, l5, true), hand(right_origin, r4, true)],
+        );
+        assert_eq!(moves(&events).len(), 1);
+        assert_uv(moves(&events)[0], l5);
+        let events = step(
+            &mut mgr,
+            13,
+            [hand(left_origin, l5, false), hand(right_origin, r4, false)],
+        );
+        assert_eq!(
+            buttons(&events, false),
+            1,
+            "the owning hand's release must reach the desktop: {events:?}"
+        );
+
+        // 9. When the owning hand leaves the panel, the hand still pointing at it takes over.
+        let events = step(&mut mgr, 14, [away, hand(right_origin, r4, false)]);
+        let events2 = step(
+            &mut mgr,
+            15,
+            [HandOverlayInput::default(), hand(right_origin, r4, false)],
+        );
+        let takeover_moves = moves(&events)
+            .into_iter()
+            .chain(moves(&events2))
+            .collect::<Vec<_>>();
+        assert_eq!(takeover_moves.len(), 1);
+        assert_uv(takeover_moves[0], r4);
     }
 
     #[test]
