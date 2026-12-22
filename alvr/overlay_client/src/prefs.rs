@@ -79,6 +79,25 @@ pub enum KeyboardLayout {
     Jis,
 }
 
+/// How trigger presses on desktop panels reach the PC.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DesktopInputMode {
+    /// The laser moves the mouse cursor and the trigger clicks.
+    #[default]
+    Mouse,
+    /// The trigger puts a finger on the screen where the laser points; aiming alone does nothing.
+    Touch,
+}
+
+impl DesktopInputMode {
+    pub fn next(self) -> Self {
+        match self {
+            Self::Mouse => Self::Touch,
+            Self::Touch => Self::Mouse,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum RightClickMode {
     /// Touch A/X + Pull Trigger (standard Quest Touch modifier) or direct B/Y.
@@ -157,6 +176,7 @@ pub enum NotifPosition {
 #[serde(default)]
 pub struct GlobalOverlayPrefs {
     pub dominant_hand: DominantHand,
+    pub desktop_input_mode: DesktopInputMode,
     pub right_click_mode: RightClickMode,
     pub reduced_motion: bool,
     pub ui_haptics: bool,
@@ -196,6 +216,7 @@ impl GlobalOverlayPrefs {
     pub fn new(default_max_fps: u32, supports_cylinder: bool) -> Self {
         Self {
             dominant_hand: DominantHand::Right,
+            desktop_input_mode: DesktopInputMode::Mouse,
             right_click_mode: RightClickMode::TouchModTrigger,
             reduced_motion: false,
             ui_haptics: true,

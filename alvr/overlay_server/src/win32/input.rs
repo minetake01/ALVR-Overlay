@@ -1,4 +1,7 @@
-use crate::traits::InputInjector;
+use crate::{
+    traits::{DesktopTouchEvent, InputInjector},
+    win32::touch::TouchInjector,
+};
 use alvr_common::anyhow::Result;
 use alvr_overlay_protocol::{MouseButton, OverlayKeyEvent, OverlayPointerEvent};
 use windows::Win32::UI::{
@@ -20,10 +23,11 @@ const XBUTTON1: u32 = 0x0001;
 const XBUTTON2: u32 = 0x0002;
 const WHEEL_DELTA: f32 = 120.0;
 
-/// Injects OS mouse/keyboard input via `SendInput`. Keys currently held down (e.g. a held Win key)
+/// Injects OS mouse/keyboard input via `SendInput` and finger contacts via touch injection. Keys currently held down (e.g. a held Win key)
 /// are tracked so they are released when the overlay session ends instead of sticking on the host.
 pub struct Win32InputInjector {
     held_keys: Vec<u16>,
+    touch: TouchInjector,
 }
 
 impl Default for Win32InputInjector {
@@ -36,7 +40,13 @@ impl Win32InputInjector {
     pub fn new() -> Self {
         Self {
             held_keys: Vec::new(),
+            touch: TouchInjector::default(),
         }
+    }
+
+    /// Ends every finger contact, for when another injector takes over.
+    pub fn lift_touches(&mut self) -> Result<()> {
+        self.touch.lift_all()
     }
 
     /// Hands over ownership of keys currently held down without releasing them on the host
@@ -264,6 +274,10 @@ impl InputInjector for Win32InputInjector {
             }
         }
         Ok(())
+    }
+
+    fn inject_touch(&mut self, event: DesktopTouchEvent) -> Result<()> {
+        self.touch.inject(event)
     }
 
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()> {

@@ -20,8 +20,8 @@ pub use geometry::{
 pub use input_mask::{HandSide, InputMaskState};
 pub use model::{OverlayAnchor, OverlayPanelConfig, OverlayShape};
 pub use prefs::{
-    DEFAULT_WRIST_OFFSET, DominantHand, GlanceSensitivity, GlobalOverlayPrefs, KeyboardLayout,
-    KeyboardMode, NotifPosition, OrientationMode, PanelUiExtras, RightClickMode,
+    DEFAULT_WRIST_OFFSET, DesktopInputMode, DominantHand, GlanceSensitivity, GlobalOverlayPrefs,
+    KeyboardLayout, KeyboardMode, NotifPosition, OrientationMode, PanelUiExtras, RightClickMode,
     TelemetryRefreshRate,
 };
 pub use state::{

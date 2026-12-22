@@ -185,6 +185,7 @@ impl FakeServer {
             }
             OverlayClientPacket::RequestIdr
             | OverlayClientPacket::Pointer(_)
+            | OverlayClientPacket::Touch(_)
             | OverlayClientPacket::Key(_)
             | OverlayClientPacket::SetHandOverlayCapture { .. } => {}
             OverlayClientPacket::SetMasterVolume { volume, muted } => {

@@ -3,8 +3,8 @@
 //! The overlay server runs inside SteamVR's `vrserver.exe` at medium integrity, so Windows UIPI
 //! silently drops `SendInput` events aimed at windows of elevated (administrator) processes.
 //! When the user opts in, the ALVR Dashboard launches `alvr_overlay_input_helper.exe` through a UAC
-//! prompt. The elevated helper owns a local named pipe and replays the pointer/keyboard events it
-//! receives from the overlay server with `SendInput` at high integrity.
+//! prompt. The elevated helper owns a local named pipe and replays the pointer/touch/keyboard events
+//! it receives from the overlay server at high integrity.
 //!
 //! Safeguards:
 //! - The helper only runs while the opt-in setting is enabled and exits as soon as it is disabled.
@@ -15,7 +15,7 @@
 
 use crate::{
     host_config::load_host_config,
-    traits::{InputInjector, InputRelayControl},
+    traits::{DesktopTouchEvent, InputInjector, InputRelayControl},
     win32::input::Win32InputInjector,
 };
 use alvr_common::anyhow::{Context, Result, anyhow, bail};
@@ -90,6 +90,7 @@ pub enum HelperMessage {
         event: OverlayPointerEvent,
         rect: (i32, i32, u32, u32),
     },
+    Touch(DesktopTouchEvent),
     Key(OverlayKeyEvent),
 }
 
@@ -332,6 +333,11 @@ impl RelayInputInjector {
                         self.local.restore_held_keys(held);
                         return false;
                     }
+                    // A contact cannot change its injecting process, so a press spanning the switch
+                    // ends here; its remaining events are ignored by the helper.
+                    if let Err(e) = self.local.lift_touches() {
+                        alvr_common::warn!("Lifting touches for the elevated helper failed: {e:#}");
+                    }
                     self.client = Some(client);
                 }
                 Err(e) => {
@@ -363,6 +369,13 @@ impl InputInjector for RelayInputInjector {
             return Ok(());
         }
         self.local.inject_pointer(event, target_desktop_rect)
+    }
+
+    fn inject_touch(&mut self, event: DesktopTouchEvent) -> Result<()> {
+        if self.relay(&HelperMessage::Touch(event)) {
+            return Ok(());
+        }
+        self.local.inject_touch(event)
     }
 
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()> {
@@ -436,6 +449,7 @@ fn serve_client(pipe: HANDLE) {
         };
         let _ = match msg {
             HelperMessage::Pointer { event, rect } => injector.inject_pointer(event, rect),
+            HelperMessage::Touch(event) => injector.inject_touch(event),
             HelperMessage::Key(event) => injector.inject_key(event),
         };
     }

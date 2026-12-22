@@ -221,6 +221,8 @@ fn run(harness: &mut Harness, name: &str, params: &Value) -> Result<Value, Strin
                             p,
                             alvr_overlay_protocol::OverlayClientPacket::Pointer(
                                 alvr_overlay_protocol::OverlayPointerEvent::Move { .. }
+                            ) | alvr_overlay_protocol::OverlayClientPacket::Touch(
+                                alvr_overlay_protocol::OverlayTouchEvent::Move { .. }
                             )
                         )
                 })

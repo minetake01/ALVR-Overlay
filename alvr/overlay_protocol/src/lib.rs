@@ -122,6 +122,27 @@ pub enum OverlayPointerEvent {
     },
 }
 
+/// Finger contact on a desktop panel. `contact` identifies the finger from `Down` to `Up`.
+///
+/// `Move` is repeated even while the finger rests, because the host OS cancels contacts that stop
+/// reporting.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub enum OverlayTouchEvent {
+    Down {
+        overlay_id: OverlayId,
+        contact: u32,
+        uv: Vec2,
+    },
+    Move {
+        overlay_id: OverlayId,
+        contact: u32,
+        uv: Vec2,
+    },
+    Up {
+        contact: u32,
+    },
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum OverlayKeyEvent {
     VirtualKey { vk: u16, pressed: bool },
@@ -337,6 +358,7 @@ pub enum OverlayClientPacket {
     },
     SetStreamingActive(bool),
     Pointer(OverlayPointerEvent),
+    Touch(OverlayTouchEvent),
     Key(OverlayKeyEvent),
     SetMasterVolume {
         volume: f32,

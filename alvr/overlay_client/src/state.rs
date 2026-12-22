@@ -10,8 +10,8 @@ use crate::{
     model::{OverlayAnchor, OverlayPanelConfig, OverlayShape},
     motion::{MotionChannel, MotionSpec, OneEuroRayFilter, TactilePress, apply_origin_motion},
     prefs::{
-        DEFAULT_WRIST_OFFSET, DominantHand, GlobalOverlayPrefs, KeyboardMode, NotifPosition,
-        PanelUiExtras, RightClickMode,
+        DEFAULT_WRIST_OFFSET, DesktopInputMode, DominantHand, GlobalOverlayPrefs, KeyboardMode,
+        NotifPosition, PanelUiExtras, RightClickMode,
     },
     storage::{self, LayoutStore},
     ui_canvas::UiCanvas,
@@ -41,8 +41,8 @@ use alvr_common::{
 use alvr_overlay_protocol::{
     AtlasLayout, AtlasRect, CaptureSourceInfo, CaptureSourceKind,
     HostNotification, HostSystemStatus, MouseButton, OverlayClientPacket, OverlayId,
-    OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket, ScaleStepDirection,
-    SharedHostConfig, SourceScaleState,
+    OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket, OverlayTouchEvent,
+    ScaleStepDirection, SharedHostConfig, SourceScaleState,
 };
 use alvr_packets::{ButtonEntry, StreamMetricsSnapshot};
 use std::{
@@ -52,6 +52,9 @@ use std::{
 };
 
 const MAX_PANELS: usize = 4;
+/// Repeat interval of a resting finger. Must stay well below the time after which Windows cancels
+/// a silent contact.
+const TOUCH_REPEAT_INTERVAL: Duration = Duration::from_millis(30);
 const METRICS_HISTORY_LEN: usize = 40;
 const NOTIFICATION_LIFETIME: Duration = Duration::from_secs(6);
 const SAVE_FEEDBACK_DURATION: Duration = Duration::from_secs(2);
@@ -547,6 +550,14 @@ pub struct UiButtonInfo {
     pub is_slider: bool,
 }
 
+/// Finger a hand currently holds on a desktop panel.
+#[derive(Clone, Copy)]
+struct TouchContact {
+    panel: OverlayId,
+    uv: Vec2,
+    sent_at: Instant,
+}
+
 /// Laser ray visual state for rendering 3D laser beam + tactile press reticle.
 #[derive(Clone, Copy, Debug)]
 pub struct LaserVisual {
@@ -788,6 +799,8 @@ pub struct OverlayManager {
     prev_primary: [bool; 2],
     prev_secondary: [bool; 2],
     active_mouse_btn: [Option<MouseButton>; 2],
+    /// Each hand is one finger, so both hands together can pinch.
+    touch_contacts: [Option<TouchContact>; 2],
     prev_toggle_btn: bool,
     prev_quick_tap: bool,
     last_quick_tap_time: Option<Instant>,
@@ -935,6 +948,7 @@ impl OverlayManager {
             prev_primary: [false; 2],
             prev_secondary: [false; 2],
             active_mouse_btn: [None; 2],
+            touch_contacts: [None; 2],
             prev_toggle_btn: false,
             prev_quick_tap: false,
             last_quick_tap_time: None,
@@ -1953,6 +1967,114 @@ impl OverlayManager {
         }
     }
 
+    /// Click-lock micro-drag deadzone: prevents trigger-pull tremor from turning presses on small
+    /// desktop controls into accidental micro-drags.
+    fn stabilized_press_uv(
+        &mut self,
+        hand_idx: usize,
+        overlay_id: OverlayId,
+        uv: Vec2,
+        smooth_strength: f32,
+    ) -> Vec2 {
+        let src_res = self.source_resolution_for(overlay_id);
+        let Some((anc_id, anc_uv, drag_unlocked)) = &mut self.click_anchor[hand_idx] else {
+            return uv;
+        };
+        if *anc_id != overlay_id || smooth_strength <= 0.01 {
+            return uv;
+        }
+        if !*drag_unlocked {
+            let delta_px =
+                ((uv - *anc_uv) * Vec2::new(src_res.x as f32, src_res.y as f32)).length();
+            *drag_unlocked = delta_px >= 4.0 + 8.0 * smooth_strength;
+        }
+        if *drag_unlocked { uv } else { *anc_uv }
+    }
+
+    /// While a toolbar popover (PanelSettings / SourcePicker) is open, a press outside of it only
+    /// dismisses it. Returns whether the press was consumed that way.
+    fn dismiss_popovers_by_press(&mut self, side: HandSide) -> bool {
+        if !self.has_panel_popover_open() {
+            return false;
+        }
+        self.close_panel_popovers();
+        self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
+        true
+    }
+
+    /// Direct secondary button (Left Y / Right B) right-clicks and the thumbstick scrolls.
+    fn send_secondary_and_scroll(
+        &mut self,
+        hand_idx: usize,
+        side: HandSide,
+        overlay_id: OverlayId,
+        uv: Vec2,
+        hand: &HandOverlayInput,
+    ) {
+        if hand.secondary_click != self.prev_secondary[hand_idx] {
+            self.pending_packets.push(OverlayClientPacket::Pointer(
+                OverlayPointerEvent::Button {
+                    overlay_id,
+                    uv,
+                    button: MouseButton::Right,
+                    pressed: hand.secondary_click,
+                },
+            ));
+            if hand.secondary_click {
+                self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
+            }
+        }
+        if hand.stick.length_squared() > 0.04 {
+            let spd = self.prefs.scroll_speed;
+            self.pending_packets.push(OverlayClientPacket::Pointer(
+                OverlayPointerEvent::Scroll {
+                    overlay_id,
+                    uv,
+                    delta_x: hand.stick.x * spd,
+                    delta_y: hand.stick.y * spd,
+                },
+            ));
+        }
+    }
+
+    /// Moves a hand's finger to `target`, putting it down or lifting it as needed.
+    fn sync_touch_contact(
+        &mut self,
+        now: Instant,
+        hand_idx: usize,
+        target: Option<(OverlayId, Vec2)>,
+    ) {
+        let contact = hand_idx as u32;
+        let previous = self.touch_contacts[hand_idx];
+        let event = match (previous, target) {
+            (None, None) => return,
+            (Some(_), None) => OverlayTouchEvent::Up { contact },
+            (None, Some((overlay_id, uv))) => OverlayTouchEvent::Down {
+                overlay_id,
+                contact,
+                uv,
+            },
+            (Some(prev), Some((overlay_id, uv))) => {
+                if (uv - prev.uv).length_squared() < 1e-8
+                    && now.saturating_duration_since(prev.sent_at) < TOUCH_REPEAT_INTERVAL
+                {
+                    return;
+                }
+                OverlayTouchEvent::Move {
+                    overlay_id,
+                    contact,
+                    uv,
+                }
+            }
+        };
+        self.touch_contacts[hand_idx] = target.map(|(panel, uv)| TouchContact {
+            panel,
+            uv,
+            sent_at: now,
+        });
+        self.pending_packets.push(OverlayClientPacket::Touch(event));
+    }
+
     /// Updates interaction state at `stream_input_loop` cadence and returns:
     /// `(filtered_buttons_for_steamvr, outgoing_overlay_packets)`.
     pub fn update_interaction(
@@ -2239,6 +2361,8 @@ impl OverlayManager {
 
         // 4. Raycast each hand against interactive UI surfaces and desktop panels
         let mut captured = [false; 2];
+        // Finger position per hand; a hand that sets none this frame lifts its finger.
+        let mut touch_targets: [Option<(OverlayId, Vec2)>; 2] = [None; 2];
         let placements = self.resolve_surfaces(now, head_pose, left_wrist, right_wrist);
 
         for (hand_idx, hand) in hands.iter().enumerate() {
@@ -2530,8 +2654,12 @@ impl OverlayManager {
                     } else {
                         None
                     };
+                    // A press ends on the device it started on, even if the mode changes meanwhile.
+                    let uses_touch = self.touch_contacts[hand_idx].is_some()
+                        || (self.prefs.desktop_input_mode == DesktopInputMode::Touch
+                            && self.active_mouse_btn[hand_idx].is_none());
                     // Only one hand drives a panel's desktop cursor; see `claim_panel_cursor`.
-                    let cursor_owner = if interactive {
+                    let cursor_owner = if interactive && !uses_touch {
                         Some(self.claim_panel_cursor(overlay_id, hand_idx))
                     } else {
                         None
@@ -2557,10 +2685,32 @@ impl OverlayManager {
                         self.emit_feedback(UiFeedbackCue::GrabStart, Some(side));
                     } else if self.grab.as_ref().is_none_or(|g| g.hand != side) {
                         if !interactive {
-                            if primary_just_pressed && self.has_panel_popover_open() {
-                                self.close_panel_popovers();
-                                self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
+                            if primary_just_pressed {
+                                self.dismiss_popovers_by_press(side);
                             }
+                        } else if uses_touch {
+                            self.last_sent_panel_uv[hand_idx] = None;
+                            if primary_just_pressed {
+                                if !self.dismiss_popovers_by_press(side) {
+                                    self.click_anchor[hand_idx] = Some((overlay_id, hit.uv, false));
+                                    touch_targets[hand_idx] = Some((overlay_id, hit.uv));
+                                    self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
+                                }
+                            } else if primary_now
+                                && self.touch_contacts[hand_idx]
+                                    .is_some_and(|c| c.panel == overlay_id)
+                            {
+                                let uv = self.stabilized_press_uv(
+                                    hand_idx,
+                                    overlay_id,
+                                    hit.uv,
+                                    smooth_strength,
+                                );
+                                touch_targets[hand_idx] = Some((overlay_id, uv));
+                            }
+                            self.send_secondary_and_scroll(
+                                hand_idx, side, overlay_id, hit.uv, hand,
+                            );
                         } else if cursor_owner != Some(hand_idx) {
                             // The other hand's laser drives this panel's cursor. Pressing a mouse
                             // button here is the gesture that hands the cursor over, and that
@@ -2573,31 +2723,13 @@ impl OverlayManager {
                                 self.panel_cursor_owner.insert(overlay_id, hand_idx);
                             }
                         } else {
-                            // Click-lock micro-drag deadzone: prevents trigger-pull tremor from
-                            // turning clicks on small desktop controls into accidental micro-drags.
-                            let src_res = self.source_resolution_for(overlay_id);
                             let effective_uv = if primary_now && !primary_just_pressed {
-                                if let Some((anc_id, anc_uv, drag_unlocked)) =
-                                    &mut self.click_anchor[hand_idx]
-                                    && *anc_id == overlay_id
-                                {
-                                    if !*drag_unlocked && smooth_strength > 0.01 {
-                                        let delta_px = ((hit.uv - *anc_uv)
-                                            * Vec2::new(src_res.x as f32, src_res.y as f32))
-                                        .length();
-                                        let deadzone_px = 4.0 + 8.0 * smooth_strength;
-                                        if delta_px >= deadzone_px {
-                                            *drag_unlocked = true;
-                                        }
-                                    }
-                                    if *drag_unlocked || smooth_strength <= 0.01 {
-                                        hit.uv
-                                    } else {
-                                        *anc_uv
-                                    }
-                                } else {
-                                    hit.uv
-                                }
+                                self.stabilized_press_uv(
+                                    hand_idx,
+                                    overlay_id,
+                                    hit.uv,
+                                    smooth_strength,
+                                )
                             } else {
                                 hit.uv
                             };
@@ -2623,14 +2755,8 @@ impl OverlayManager {
                             }
 
                             // Trigger click with Right-Click Modifier (Touch A/X + Trigger or Click A/X + Trigger).
-                            // If a toolbar popover (PanelSettings / SourcePicker) is open, clicking the
-                            // panel dismisses the popover and consumes the click so it does not fire an
-                            // unintended desktop click behind it.
                             if primary_just_pressed {
-                                if self.has_panel_popover_open() {
-                                    self.close_panel_popovers();
-                                    self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
-                                } else {
+                                if !self.dismiss_popovers_by_press(side) {
                                     let use_right = match self.prefs.right_click_mode {
                                         RightClickMode::TouchModTrigger => {
                                             hand.right_click_touch_mod
@@ -2680,42 +2806,17 @@ impl OverlayManager {
                                 }
                             }
 
-                            // Direct Secondary button (Left Y / Right B) also fires Right Click
-                            if secondary_now != self.prev_secondary[hand_idx] {
-                                self.pending_packets.push(OverlayClientPacket::Pointer(
-                                    OverlayPointerEvent::Button {
-                                        overlay_id,
-                                        uv: hit.uv,
-                                        button: MouseButton::Right,
-                                        pressed: secondary_now,
-                                    },
-                                ));
-                                if secondary_now {
-                                    self.emit_feedback(UiFeedbackCue::PanelClick, Some(side));
-                                }
-                            }
-
-                            if hand.stick.length_squared() > 0.04 {
-                                let spd = self.prefs.scroll_speed;
-                                self.pending_packets.push(OverlayClientPacket::Pointer(
-                                    OverlayPointerEvent::Scroll {
-                                        overlay_id,
-                                        uv: hit.uv,
-                                        delta_x: hand.stick.x * spd,
-                                        delta_y: hand.stick.y * spd,
-                                    },
-                                ));
-                            }
+                            self.send_secondary_and_scroll(
+                                hand_idx, side, overlay_id, hit.uv, hand,
+                            );
                         }
                     }
                 }
                 None => {
                     if primary_just_pressed
                         && self.grab.as_ref().is_none_or(|g| g.hand != side)
-                        && self.has_panel_popover_open()
                     {
-                        self.close_panel_popovers();
-                        self.emit_feedback(UiFeedbackCue::ToggleOff, Some(side));
+                        self.dismiss_popovers_by_press(side);
                     }
                     if let Some(btn) = self.active_mouse_btn[hand_idx].take()
                         && let Some((prev_id, prev_hit)) = self.hovered_panel[hand_idx]
@@ -2743,6 +2844,10 @@ impl OverlayManager {
 
             self.prev_primary[hand_idx] = primary_now;
             self.prev_secondary[hand_idx] = secondary_now;
+        }
+
+        for (hand_idx, target) in touch_targets.into_iter().enumerate() {
+            self.sync_touch_contact(now, hand_idx, target);
         }
 
         // A hand keeps a panel's cursor only while its laser stays on that panel; once it leaves,
@@ -2773,7 +2878,7 @@ impl OverlayManager {
             self.persist_prefs();
         }
 
-        // Desktop clicks consume one-shot modifiers (Shift+click, Ctrl+click) like Sticky Keys;
+        // Desktop clicks and taps consume one-shot modifiers (Shift+click, Ctrl+click) like Sticky Keys;
         // modifier releases are appended after the mouse-up so the click sees them held.
         let pointer_buttons: Vec<bool> = self
             .pending_packets
@@ -2782,6 +2887,8 @@ impl OverlayManager {
                 OverlayClientPacket::Pointer(OverlayPointerEvent::Button { pressed, .. }) => {
                     Some(*pressed)
                 }
+                OverlayClientPacket::Touch(OverlayTouchEvent::Down { .. }) => Some(true),
+                OverlayClientPacket::Touch(OverlayTouchEvent::Up { .. }) => Some(false),
                 _ => None,
             })
             .collect();
@@ -3607,6 +3714,10 @@ impl OverlayManager {
                 self.prefs.dominant_hand = h;
                 prefs_changed = true;
             }
+            GlobalSettingsAction::SetDesktopInputMode(m) => {
+                self.prefs.desktop_input_mode = m;
+                prefs_changed = true;
+            }
             GlobalSettingsAction::SetRightClickMode(m) => {
                 self.prefs.right_click_mode = m;
                 prefs_changed = true;
@@ -4349,6 +4460,7 @@ impl OverlayManager {
                 let sig = hash_values(&[
                     self.global_settings_tab as u64,
                     self.prefs.dominant_hand as u64,
+                    self.prefs.desktop_input_mode as u64,
                     self.prefs.right_click_mode as u64,
                     self.prefs.reduced_motion as u64,
                     self.prefs.ui_haptics as u64,
@@ -6433,6 +6545,101 @@ mod tests {
             !pkts_hidden
                 .iter()
                 .any(|p| matches!(p, OverlayClientPacket::Pointer(_)))
+        );
+    }
+
+    /// In touch mode the trigger is a finger: aiming sends nothing, a resting finger keeps
+    /// reporting, both hands touch independently, and every way of ending a press lifts it.
+    #[test]
+    fn touch_mode_turns_trigger_presses_into_finger_contacts() {
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.prefs.pointer_smoothing = 0.0;
+        mgr.prefs.desktop_input_mode = DesktopInputMode::Touch;
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: CaptureSourceId(0),
+                kind: CaptureSourceKind::Monitor,
+                title: "Display 1".into(),
+                resolution: UVec2::new(1920, 1080),
+                is_primary: true,
+                scale_state: None,
+            }]),
+            head,
+        );
+        mgr.toggle_visibility(head);
+        let center = mgr.panels[0].local_pose.position;
+        let hand = |x: f32, primary: bool| HandOverlayInput {
+            aim_pose: Some(Pose {
+                position: head.position,
+                orientation: Quat::from_rotation_arc(
+                    Vec3::NEG_Z,
+                    (center + Vec3::X * x - head.position).normalize(),
+                ),
+            }),
+            primary_click: primary,
+            ..Default::default()
+        };
+        let idle = HandOverlayInput::default();
+        let t0 = Instant::now();
+        let step = |mgr: &mut OverlayManager, ms: u64, hands: [HandOverlayInput; 2]| {
+            let (_, packets) = mgr.update_interaction(
+                t0 + Duration::from_millis(ms),
+                head,
+                hands,
+                vec![],
+                |_| None,
+            );
+            packets
+                .into_iter()
+                .filter_map(|p| match p {
+                    OverlayClientPacket::Touch(OverlayTouchEvent::Down { contact, .. }) => {
+                        Some(("down", contact))
+                    }
+                    OverlayClientPacket::Touch(OverlayTouchEvent::Move { contact, .. }) => {
+                        Some(("move", contact))
+                    }
+                    OverlayClientPacket::Touch(OverlayTouchEvent::Up { contact }) => {
+                        Some(("up", contact))
+                    }
+                    OverlayClientPacket::Pointer(e) => panic!("mouse event in touch mode: {e:?}"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+
+        assert!(step(&mut mgr, 0, [idle, hand(0.1, false)]).is_empty(), "aiming only");
+        assert_eq!(step(&mut mgr, 10, [idle, hand(0.1, true)]), [("down", 1)]);
+        assert!(step(&mut mgr, 20, [idle, hand(0.1, true)]).is_empty());
+        assert_eq!(
+            step(&mut mgr, 50, [idle, hand(0.1, true)]),
+            [("move", 1)],
+            "a resting finger is repeated so that Windows recognizes press-and-hold"
+        );
+        assert_eq!(
+            step(&mut mgr, 60, [hand(-0.1, true), hand(0.2, true)]),
+            [("down", 0), ("move", 1)]
+        );
+
+        // Switching the mode mid-press must not strand the finger or turn it into a mouse drag.
+        mgr.prefs.desktop_input_mode = DesktopInputMode::Mouse;
+        assert_eq!(
+            step(&mut mgr, 70, [hand(-0.2, true), hand(0.2, false)]),
+            [("move", 0), ("up", 1)]
+        );
+        mgr.prefs.desktop_input_mode = DesktopInputMode::Touch;
+
+        assert_eq!(step(&mut mgr, 80, [idle, idle]), [("up", 0)], "tracking lost");
+
+        assert_eq!(step(&mut mgr, 90, [idle, hand(0.1, true)]), [("down", 1)]);
+        mgr.toggle_visibility(head);
+        assert_eq!(
+            step(&mut mgr, 100, [idle, hand(0.1, true)]),
+            [("up", 1)],
+            "overlay hidden"
         );
     }
 

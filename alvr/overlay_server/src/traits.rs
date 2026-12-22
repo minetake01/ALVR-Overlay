@@ -4,6 +4,7 @@ use alvr_overlay_protocol::{
     OverlayKeyEvent, OverlayPointerEvent,
 };
 use alvr_session::CodecType;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
 /// Platform-owned handle for a capturable source.
@@ -97,13 +98,23 @@ pub trait EncoderBackend: Send {
     ) -> Result<Option<EncodedOverlayFrame>>;
 }
 
-/// Abstract OS mouse / keyboard injection backend.
+/// Finger contact resolved to a virtual-desktop pixel.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DesktopTouchEvent {
+    Down { contact: u32, position: (i32, i32) },
+    Move { contact: u32, position: (i32, i32) },
+    Up { contact: u32 },
+}
+
+/// Abstract OS mouse / touch / keyboard injection backend.
 pub trait InputInjector: Send {
     fn inject_pointer(
         &mut self,
         event: OverlayPointerEvent,
         target_desktop_rect: (i32, i32, u32, u32),
     ) -> Result<()>;
+
+    fn inject_touch(&mut self, event: DesktopTouchEvent) -> Result<()>;
 
     fn inject_key(&mut self, event: OverlayKeyEvent) -> Result<()>;
 }

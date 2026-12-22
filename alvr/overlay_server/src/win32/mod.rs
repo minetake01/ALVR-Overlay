@@ -6,3 +6,4 @@ pub mod input;
 pub mod notifications;
 pub mod nvenc;
 pub mod system;
+pub mod touch;

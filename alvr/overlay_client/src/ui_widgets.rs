@@ -2,8 +2,8 @@ use crate::{
     geometry::CYLINDER_MAX_ANGLE_RAD,
     model::{OverlayAnchor, OverlayPanelConfig, OverlayShape},
     prefs::{
-        DominantHand, GlanceSensitivity, GlobalOverlayPrefs, KeyboardLayout, KeyboardMode,
-        NotifPosition, OrientationMode, PanelUiExtras, RightClickMode, TelemetryRefreshRate,
+        DesktopInputMode, DominantHand, GlanceSensitivity, GlobalOverlayPrefs, KeyboardLayout,
+        KeyboardMode, NotifPosition, OrientationMode, PanelUiExtras, RightClickMode, TelemetryRefreshRate,
     },
     ui_canvas::{FontWeight, IconKind, Rgba, UiCanvas},
     virtual_keys::{KeySurface, ModifierIndicator},
@@ -254,6 +254,7 @@ pub enum GlobalSliderKind {
 pub enum GlobalSettingsAction {
     SelectTab(SettingsTab),
     SetDominantHand(DominantHand),
+    SetDesktopInputMode(DesktopInputMode),
     SetRightClickMode(RightClickMode),
     SetReducedMotion(bool),
     SetUiHaptics(bool),
@@ -2846,7 +2847,7 @@ pub fn build_global_settings_buttons(
                 ),
                 // Right Col: Pointer Smoothing + Scroll Speed + UI Feedback toggles
                 UiButton {
-                    rect_uv: [0.525, 0.305, 0.965, 0.475],
+                    rect_uv: [0.525, 0.305, 0.965, 0.450],
                     extra_rect_uv: None,
                     label: "Pointer Smoothing".into(),
                     value_text: Some(format!("{:.0}%", smooth_frac * 100.0)),
@@ -2856,7 +2857,7 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::PointerSmoothing),
                 },
                 UiButton {
-                    rect_uv: [0.525, 0.495, 0.965, 0.665],
+                    rect_uv: [0.525, 0.465, 0.965, 0.610],
                     extra_rect_uv: None,
                     label: "Scroll Speed".into(),
                     value_text: Some(format!("{:.0}%", scroll_frac * 100.0)),
@@ -2866,16 +2867,26 @@ pub fn build_global_settings_buttons(
                     action: GlobalSettingsAction::DragSlider(GlobalSliderKind::ScrollSpeed),
                 },
                 UiButton::simple(
-                    [0.525, 0.745, 0.738, 0.855],
+                    [0.525, 0.675, 0.738, 0.765],
                     if prefs.ui_haptics { "Haptics: On" } else { "Haptics: Off" },
                     if prefs.ui_haptics { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetUiHaptics(!prefs.ui_haptics),
                 ),
                 UiButton::simple(
-                    [0.752, 0.745, 0.965, 0.855],
+                    [0.752, 0.675, 0.965, 0.765],
                     if prefs.ui_sounds { "Sounds: On" } else { "Sounds: Off" },
                     if prefs.ui_sounds { ButtonStyle::Active } else { ButtonStyle::Subtle },
                     GlobalSettingsAction::SetUiSounds(!prefs.ui_sounds),
+                ),
+                // Right Col: how trigger presses on desktop panels reach the PC
+                UiButton::simple(
+                    [0.525, 0.780, 0.965, 0.865],
+                    match prefs.desktop_input_mode {
+                        DesktopInputMode::Mouse => "Desktop Input: Mouse",
+                        DesktopInputMode::Touch => "Desktop Input: Touch",
+                    },
+                    if prefs.desktop_input_mode == DesktopInputMode::Touch { ButtonStyle::Active } else { ButtonStyle::Subtle },
+                    GlobalSettingsAction::SetDesktopInputMode(prefs.desktop_input_mode.next()),
                 ),
             ]);
         }
@@ -3238,7 +3249,7 @@ pub fn render_global_settings(
             canvas.draw_text_weighted("DOMINANT HAND", 0.038 * w, 0.302 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("RIGHT-CLICK (A/X + TRIGGER)", 0.038 * w, 0.512 * h, 270.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.draw_text_weighted("MOTION & ANIMATIONS", 0.038 * w, 0.722 * h, 250.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
-            canvas.draw_text_weighted("UI FEEDBACK", 0.528 * w, 0.700 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
+            canvas.draw_text_weighted("UI FEEDBACK", 0.528 * w, 0.632 * h, 240.0, 12.0, FontWeight::SemiBold, Rgba::TEXT_MUTED, false);
             canvas.fill_rounded_rect(0.525 * w, 0.880 * h, 0.44 * w, 0.085 * h, 10.0, Rgba::CARD_BG);
             canvas.draw_text_in_rect(
                 "Grip+Trig: Scale  •  2x Left X: Toggle",

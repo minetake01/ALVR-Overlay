@@ -15,6 +15,7 @@ use alvr_overlay_client::{
 };
 use alvr_overlay_protocol::{
     MouseButton, OverlayClientPacket, OverlayKeyEvent, OverlayPointerEvent, OverlayServerPacket,
+    OverlayTouchEvent,
 };
 use serde::Serialize;
 use std::{path::PathBuf, time::Instant};
@@ -121,6 +122,10 @@ impl Harness {
                     MouseButton::Forward => "Forward",
                 };
                 self.marks.click.insert(*overlay_id, (*uv, label.into()));
+                self.atlas_dirty = true;
+            }
+            OverlayClientPacket::Touch(OverlayTouchEvent::Down { overlay_id, uv, .. }) => {
+                self.marks.click.insert(*overlay_id, (*uv, "Tap".into()));
                 self.atlas_dirty = true;
             }
             OverlayClientPacket::Key(OverlayKeyEvent::UnicodeChar(c)) => {

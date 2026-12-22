@@ -3,15 +3,15 @@ use crate::{
     display_mode::DisplayModeController,
     host_config::{host_config_modified_time, load_host_config, update_host_config},
     traits::{
-        CaptureBackend, CaptureSourceKey, EncoderBackend, InputInjector, InputRelayControl,
-        NotificationBackend, PlatformCaptureSource, SystemStatusBackend,
+        CaptureBackend, CaptureSourceKey, DesktopTouchEvent, EncoderBackend, InputInjector,
+        InputRelayControl, NotificationBackend, PlatformCaptureSource, SystemStatusBackend,
     },
     voice::VoiceSessionController,
 };
 use alvr_common::{
     anyhow::Result,
     error,
-    glam::UVec2,
+    glam::{UVec2, Vec2},
     info,
     warn,
     parking_lot::{Condvar, Mutex},
@@ -19,7 +19,7 @@ use alvr_common::{
 use alvr_overlay_protocol::{
     AtlasLayout, AudioDeviceVolume, CaptureSourceId, CaptureSourceInfo, CaptureSourceKind,
     OverlayClientPacket, OverlayDecoderConfig, OverlayId, OverlayKeyEvent, OverlayPointerEvent,
-    OverlayServerPacket, OverlayVideoPacketHeader, VoiceStatus,
+    OverlayServerPacket, OverlayTouchEvent, OverlayVideoPacketHeader, VoiceStatus,
 };
 use alvr_session::CodecType;
 use std::{
@@ -193,6 +193,46 @@ fn stable_hash_id(stable_key: &str) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash & 0x7fff_ffff_ffff_ffff
+}
+
+type DesktopRect = (i32, i32, u32, u32);
+
+/// Desktop area currently shown on an overlay panel.
+fn panel_desktop_rect(
+    overlay_id: OverlayId,
+    active_layout: Option<&AtlasLayout>,
+    source_ids: &SourceIdRegistry,
+    capture: &dyn CaptureBackend,
+) -> Option<DesktopRect> {
+    let tile = active_layout?
+        .tiles
+        .iter()
+        .find(|t| t.overlay_id == overlay_id)?;
+    capture.source_desktop_rect(source_ids.key_for(&tile.source_id)?)
+}
+
+/// A finger whose panel no longer shows a source is lifted instead of being left on the desktop.
+fn resolve_touch(
+    event: OverlayTouchEvent,
+    panel_rect: impl Fn(OverlayId) -> Option<DesktopRect>,
+) -> DesktopTouchEvent {
+    let pixel = |overlay_id, uv: Vec2| {
+        let (x, y, w, h) = panel_rect(overlay_id)?;
+        let offset = uv.clamp(Vec2::ZERO, Vec2::ONE)
+            * UVec2::new(w.saturating_sub(1), h.saturating_sub(1)).as_vec2();
+        Some((x + offset.x.round() as i32, y + offset.y.round() as i32))
+    };
+    match event {
+        OverlayTouchEvent::Down { overlay_id, contact, uv } => match pixel(overlay_id, uv) {
+            Some(position) => DesktopTouchEvent::Down { contact, position },
+            None => DesktopTouchEvent::Up { contact },
+        },
+        OverlayTouchEvent::Move { overlay_id, contact, uv } => match pixel(overlay_id, uv) {
+            Some(position) => DesktopTouchEvent::Move { contact, position },
+            None => DesktopTouchEvent::Up { contact },
+        },
+        OverlayTouchEvent::Up { contact } => DesktopTouchEvent::Up { contact },
+    }
 }
 
 struct EnumeratedSources {
@@ -447,13 +487,27 @@ fn run_worker(
                         | OverlayPointerEvent::Button { overlay_id, .. }
                         | OverlayPointerEvent::Scroll { overlay_id, .. } => overlay_id,
                     };
-                    if let Some(layout) = &active_layout
-                        && let Some(tile) = layout.tiles.iter().find(|t| t.overlay_id == overlay_id)
-                        && let Some(source_key) = source_ids.key_for(&tile.source_id)
-                        && let Some(rect) = backends.capture.source_desktop_rect(source_key)
-                        && let Err(e) = backends.input.inject_pointer(event, rect)
+                    if let Some(rect) = panel_desktop_rect(
+                        overlay_id,
+                        active_layout.as_ref(),
+                        &source_ids,
+                        &*backends.capture,
+                    ) && let Err(e) = backends.input.inject_pointer(event, rect)
                     {
                         error!("Overlay pointer injection failed: {e:#}");
+                    }
+                }
+                OverlayClientPacket::Touch(event) => {
+                    let event = resolve_touch(event, |overlay_id| {
+                        panel_desktop_rect(
+                            overlay_id,
+                            active_layout.as_ref(),
+                            &source_ids,
+                            &*backends.capture,
+                        )
+                    });
+                    if let Err(e) = backends.input.inject_touch(event) {
+                        error!("Overlay touch injection failed: {e:#}");
                     }
                 }
                 OverlayClientPacket::Key(event) => {
@@ -1298,6 +1352,31 @@ mod tests {
     };
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    #[test]
+    fn touch_maps_to_the_panel_area_and_lifts_when_the_panel_is_gone() {
+        let down = |x, y| OverlayTouchEvent::Down {
+            overlay_id: OverlayId(1),
+            contact: 1,
+            uv: Vec2::new(x, y),
+        };
+        // Monitor left of the primary one: virtual-desktop coordinates are negative.
+        let rect = |_| Some((-1920, 0, 1920, 1080));
+        assert_eq!(
+            resolve_touch(down(0.0, 0.0), rect),
+            DesktopTouchEvent::Down { contact: 1, position: (-1920, 0) }
+        );
+        assert_eq!(
+            resolve_touch(down(1.2, 1.0), rect),
+            DesktopTouchEvent::Down { contact: 1, position: (-1, 1079) }
+        );
+        let moved = OverlayTouchEvent::Move {
+            overlay_id: OverlayId(1),
+            contact: 1,
+            uv: Vec2::ZERO,
+        };
+        assert_eq!(resolve_touch(moved, |_| None), DesktopTouchEvent::Up { contact: 1 });
+    }
+
     struct MockCapture {
         sources: Arc<Mutex<Vec<PlatformCaptureSource>>>,
         clear_count: Arc<AtomicUsize>,
@@ -1386,6 +1465,9 @@ mod tests {
     struct DummyInput;
     impl InputInjector for DummyInput {
         fn inject_pointer(&mut self, _: OverlayPointerEvent, _: (i32, i32, u32, u32)) -> Result<()> {
+            Ok(())
+        }
+        fn inject_touch(&mut self, _: DesktopTouchEvent) -> Result<()> {
             Ok(())
         }
         fn inject_key(&mut self, _: OverlayKeyEvent) -> Result<()> {
