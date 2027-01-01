@@ -133,6 +133,17 @@ pub fn build_streamer(
         }
         fs::rename(&models_dir, &models_backup).ok();
     }
+    let upscaler_dir = build_layout.config_dir.join("upscaler");
+    let upscaler_backup = afs::streamer_build_dir()
+        .parent()
+        .unwrap()
+        .join("alvr_streamer_upscaler_preserve");
+    if keep_config && upscaler_dir.is_dir() {
+        if upscaler_backup.exists() {
+            fs::remove_dir_all(&upscaler_backup).ok();
+        }
+        fs::rename(&upscaler_dir, &upscaler_backup).ok();
+    }
 
     sh.remove_path(afs::streamer_build_dir()).ok();
     sh.create_dir(build_layout.openvr_driver_lib_dir()).unwrap();
@@ -146,6 +157,9 @@ pub fn build_streamer(
     }
     if keep_config && models_backup.is_dir() {
         fs::rename(&models_backup, &models_dir).ok();
+    }
+    if keep_config && upscaler_backup.is_dir() {
+        fs::rename(&upscaler_backup, &upscaler_dir).ok();
     }
 
     if let Some(root) = root {
