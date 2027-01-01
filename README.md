@@ -44,7 +44,7 @@ This fork combines both approaches inside ALVR:
 - **Opt-In Local Voice Input (Speech-to-Text)**: Disabled by default with zero upfront downloads. Enable in **ALVR Dashboard → Overlay** to download and switch on demand between local models — **Cohere Transcribe 2** and **Transcribe 2 Nano**, **Whisper Large-v3-Turbo (Q5_K_M)**, **Whisper Small (Q8_0)**, **Parakeet TDT 0.6B v3 (Q8_0)** and **Qwen3-ASR 0.6B (Q8_0)** — then dictate straight from the VR keyboard's mic button. Everything runs locally through a pinned [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) `v0.6.0` runtime (CUDA or Vulkan, with CPU fallback); the runtime and models are downloaded on demand and verified against pinned SHA-256 digests.
 - **ALVR Dashboard Overlay Tab**: Configure PC-side overlay settings — FPS cap, notifications, display-scale controls, microphone selection, opt-in voice models, and the elevated input helper — from ALVR Dashboard, synced live to the headset (`overlay_host_config.json`). Headset-only preferences (keyboard layout, wrist gaze, right-click mode, etc.) remain in the in-VR Settings (`overlay_prefs.json`).
 - **Windows Toast Notifications**: Forwards Windows notifications (`UserNotificationListener`) as non-intrusive head-up toasts.
-- **Hand Tracking**: Ergonomic index-finger pointing ray and thumb-index pinch click with hysteresis.
+- **Hand Tracking**: The laser runs from the shoulder through the index knuckle, so bending the fingers does not move the aim. Gestures match VRChat: thumb-index pinch is Use (click), a clenched fist is Grab (move). No laser is shown while the palm faces your face.
 - **Persistent Layout Slots**: Up to 4 layout slots store panel positions, sizes, curvature, anchors, and opacity in `overlay_layout.json`. Saving is explicit through the Save action / slot controls, not automatic.
 
 ---
@@ -59,8 +59,8 @@ This fork combines both approaches inside ALVR:
 | **Right Click** | **Touch A (Right) / X (Left) + Trigger** (configurable to Click+Trigger or direct **B / Y** in `Prefs`) |
 | **Touch: Tap / Swipe / Long-Press** | Set `Desktop Input: Touch` in `Prefs → General`, then use **Trigger** as a finger: pull to tap, move while pulled to swipe, keep pulled to long-press (both hands together pinch). Aiming alone does not move the cursor, and the A / X right-click modifier is not used; **B / Y** still right-clicks |
 | **Scroll** | **Thumbstick** while aiming at a desktop/window panel |
-| **Move Panel / Keyboard / Stats / Prefs** | Hold **Grip (Squeeze)** while aiming |
-| **Scale / Resize (Single-Handed)** | Hold **Grip + Trigger** on a panel and move hand **forward (enlarge) / back (shrink)** |
+| **Move Panel / Keyboard / Stats / Prefs** | Hold **Grip (Squeeze)** while aiming (Hand Tracking: clench your fist while pointing at it) |
+| **Scale / Resize (Single-Handed)** | Hold **Grip + Trigger** on a panel and move hand **forward (enlarge) / back (shrink)** (Hand Tracking: keep middle, ring and little fingers clenched and pinch thumb and index) |
 | **Scale / Resize (Two-Handed)** | Hold **Both Grips** while grabbing a panel and spread / pinch hands |
 | **Adjust Distance (while grabbing)** | **Thumbstick Up / Down** |
 | **Adjust Curvature (while grabbing)** | **Thumbstick Left / Right** (flat ↔ curved cylinder) |

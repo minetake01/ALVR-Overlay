@@ -6,6 +6,7 @@ use crate::{
         intersect_ray_quad_plane, panel_size_meters, resolve_panel_world_pose,
         spawn_pose_in_front_of_head,
     },
+    hand_gesture::{BareHandTracker, HandSkeleton, TorsoYaw},
     input_mask::{HandSide, InputMaskState},
     model::{OverlayAnchor, OverlayPanelConfig, OverlayShape},
     motion::{MotionChannel, MotionSpec, OneEuroRayFilter, TactilePress, apply_origin_motion},
@@ -64,8 +65,9 @@ const WRIST_INTERACT_GRACE: Duration = Duration::from_millis(320);
 const WRIST_GAZE_MIN_DIST_M: f32 = 0.14;
 const WRIST_GAZE_MAX_DIST_M: f32 = 0.68;
 const DOUBLE_TAP_WINDOW: Duration = Duration::from_millis(360);
-const PINCH_PRESS_THRESHOLD_M: f32 = 0.022;
-const PINCH_RELEASE_THRESHOLD_M: f32 = 0.032;
+/// How far (radians) a bare hand may drift during a press before it becomes a drag. Opening and
+/// closing a pinch moves the whole hand more than a trigger moves a controller.
+const BARE_HAND_CLICK_DEADZONE_RAD: f32 = 0.02;
 const HOVER_FEEDBACK_COOLDOWN: Duration = Duration::from_millis(30);
 const SLIDER_DETENT_STEPS: f32 = 20.0;
 const VK_LWIN: u16 = 0x5B;
@@ -113,7 +115,9 @@ pub struct HandOverlayInput {
     pub toggle_button: bool,
     /// Single-button quick tap (Left X); double-tapping within 360 ms toggles overlay visibility.
     pub quick_toggle_tap: bool,
-    pub hand_pinch_distance_m: Option<f32>,
+    /// Joints of a hand that holds no controller. The laser, `primary_*` and `grab_held` are then
+    /// taken from its gestures.
+    pub bare_hand: Option<HandSkeleton>,
 }
 
 /// Resolved desktop/window overlay panel ready for OpenXR composition layer submission.
@@ -804,7 +808,9 @@ pub struct OverlayManager {
     prev_toggle_btn: bool,
     prev_quick_tap: bool,
     last_quick_tap_time: Option<Instant>,
-    hand_pinching: [bool; 2],
+    bare_hands: [BareHandTracker; 2],
+    torso_yaw: TorsoYaw,
+    prev_grab_held: [bool; 2],
     grab: Option<GrabState>,
     active_ui_slider: [Option<ActiveUiSlider>; 2],
     active_lasers: [Option<LaserVisual>; 2],
@@ -952,7 +958,9 @@ impl OverlayManager {
             prev_toggle_btn: false,
             prev_quick_tap: false,
             last_quick_tap_time: None,
-            hand_pinching: [false; 2],
+            bare_hands: [BareHandTracker::default(); 2],
+            torso_yaw: TorsoYaw::default(),
+            prev_grab_held: [false; 2],
             grab: None,
             active_ui_slider: [None; 2],
             active_lasers: [None; 2],
@@ -1967,6 +1975,31 @@ impl OverlayManager {
         }
     }
 
+    /// Click-lock deadzone in source pixels; `0.0` disables it.
+    fn click_deadzone_px(
+        &self,
+        overlay_id: OverlayId,
+        distance: f32,
+        smooth_strength: f32,
+        bare_hand: bool,
+    ) -> f32 {
+        let controller = if smooth_strength > 0.01 {
+            4.0 + 8.0 * smooth_strength
+        } else {
+            0.0
+        };
+        if !bare_hand {
+            return controller;
+        }
+        let width_m = self
+            .panels
+            .iter()
+            .find(|p| p.id == overlay_id)
+            .map_or(1.35, |p| p.width_meters.max(0.1));
+        let px_per_m = self.source_resolution_for(overlay_id).x as f32 / width_m;
+        controller.max(BARE_HAND_CLICK_DEADZONE_RAD * distance * px_per_m)
+    }
+
     /// Click-lock micro-drag deadzone: prevents trigger-pull tremor from turning presses on small
     /// desktop controls into accidental micro-drags.
     fn stabilized_press_uv(
@@ -1974,21 +2007,60 @@ impl OverlayManager {
         hand_idx: usize,
         overlay_id: OverlayId,
         uv: Vec2,
-        smooth_strength: f32,
+        deadzone_px: f32,
     ) -> Vec2 {
         let src_res = self.source_resolution_for(overlay_id);
         let Some((anc_id, anc_uv, drag_unlocked)) = &mut self.click_anchor[hand_idx] else {
             return uv;
         };
-        if *anc_id != overlay_id || smooth_strength <= 0.01 {
+        if *anc_id != overlay_id || deadzone_px <= 0.0 {
             return uv;
         }
         if !*drag_unlocked {
             let delta_px =
                 ((uv - *anc_uv) * Vec2::new(src_res.x as f32, src_res.y as f32)).length();
-            *drag_unlocked = delta_px >= 4.0 + 8.0 * smooth_strength;
+            *drag_unlocked = delta_px >= deadzone_px;
         }
         if *drag_unlocked { uv } else { *anc_uv }
+    }
+
+    /// Releases the mouse button a hand still holds when its laser leaves the panel.
+    fn release_mouse_button(&mut self, hand_idx: usize) {
+        if let Some(button) = self.active_mouse_btn[hand_idx].take()
+            && let Some((overlay_id, hit)) = self.hovered_panel[hand_idx]
+        {
+            self.pending_packets.push(OverlayClientPacket::Pointer(
+                OverlayPointerEvent::Button {
+                    overlay_id,
+                    uv: hit.uv,
+                    button,
+                    pressed: false,
+                },
+            ));
+        }
+    }
+
+    /// Replaces the laser, trigger and grip of hands without a controller by their gestures.
+    fn apply_bare_hand_gestures(
+        &mut self,
+        now: Instant,
+        head_pose: Pose,
+        hands: &mut [HandOverlayInput; 2],
+    ) {
+        self.torso_yaw.update(head_pose);
+        for (hand_idx, side) in [HandSide::Left, HandSide::Right].into_iter().enumerate() {
+            let hand = &mut hands[hand_idx];
+            let Some(joints) = &hand.bare_hand else {
+                self.bare_hands[hand_idx] = BareHandTracker::default();
+                continue;
+            };
+            let input =
+                self.bare_hands[hand_idx].update(now, side, joints, head_pose, &self.torso_yaw);
+            hand.aim_pose = input.aim_pose;
+            hand.primary_trigger = input.pinch_strength;
+            hand.primary_click = input.pinching;
+            hand.grab_held = input.grabbing;
+        }
     }
 
     /// While a toolbar popover (PanelSettings / SourcePicker) is open, a press outside of it only
@@ -2081,10 +2153,30 @@ impl OverlayManager {
         &mut self,
         now: Instant,
         head_pose: Pose,
-        hands: [HandOverlayInput; 2],
+        mut hands: [HandOverlayInput; 2],
         raw_buttons: Vec<ButtonEntry>,
         classify_hand: impl Fn(u64) -> Option<HandSide>,
     ) -> (Vec<ButtonEntry>, Vec<OverlayClientPacket>) {
+        self.apply_bare_hand_gestures(now, head_pose, &mut hands);
+        let smooth_strength = (self.prefs.pointer_smoothing / 0.80).clamp(0.0, 1.0);
+        // `(raw, smoothed)` laser per hand.
+        let rays: [Option<(Ray, Ray)>; 2] = std::array::from_fn(|i| {
+            let Some(aim_pose) = hands[i].aim_pose else {
+                self.ray_filters[i].reset();
+                return None;
+            };
+            let raw = Ray::from_openxr_pose(aim_pose);
+            let smoothed =
+                self.ray_filters[i].update(now, raw, smooth_strength, hands[i].primary_trigger);
+            Some((raw, smoothed))
+        });
+        // A bare hand is often clenched while it does something else. It grabs only what it points
+        // at when it closes, not what its laser touches later.
+        let can_start_grab: [bool; 2] = std::array::from_fn(|i| {
+            hands[i].grab_held && (hands[i].bare_hand.is_none() || !self.prev_grab_held[i])
+        });
+        self.prev_grab_held = hands.map(|hand| hand.grab_held);
+
         // 1a. Chord toggle (Left Squeeze + Left Stick Click)
         let toggle_btn = hands[0].toggle_button;
         if toggle_btn && !self.prev_toggle_btn {
@@ -2156,8 +2248,14 @@ impl OverlayManager {
 
             if hand.grab_held
                 && let Some(aim_pose) = hand.aim_pose
+                && let Some((raw_ray, smoothed_ray)) = rays[hand_idx]
             {
-                let ray = Ray::from_openxr_pose(aim_pose);
+                // Hand tracking is too noisy to attach a panel to it directly.
+                let ray = if hand.bare_hand.is_some() {
+                    smoothed_ray
+                } else {
+                    raw_ray
+                };
                 if hand.stick.y.abs() > 0.25 {
                     let (min_d, max_d, step) = if matches!(grab.target, GrabTarget::WristWatch) {
                         (0.10, 1.2, 0.02)
@@ -2372,18 +2470,7 @@ impl OverlayManager {
                 HandSide::Right
             };
 
-            // Hand-tracking pinch hysteresis
-            if let Some(pinch_d) = hand.hand_pinch_distance_m {
-                if !self.hand_pinching[hand_idx] && pinch_d <= PINCH_PRESS_THRESHOLD_M {
-                    self.hand_pinching[hand_idx] = true;
-                } else if self.hand_pinching[hand_idx] && pinch_d >= PINCH_RELEASE_THRESHOLD_M {
-                    self.hand_pinching[hand_idx] = false;
-                }
-            } else {
-                self.hand_pinching[hand_idx] = false;
-            }
-
-            let primary_now = hand.primary_click || self.hand_pinching[hand_idx];
+            let primary_now = hand.primary_click;
             // Physical-like keys: released when the trigger is up or the ray left the key, and
             // modifier presses released with the trigger (runs before hover so nothing sticks).
             self.vkeys
@@ -2396,8 +2483,8 @@ impl OverlayManager {
                 self.reticle_press[hand_idx].update(now, primary_now)
             };
 
-            let Some(aim_pose) = hand.aim_pose else {
-                self.ray_filters[hand_idx].reset();
+            let Some((raw_ray, ray)) = rays[hand_idx] else {
+                self.release_mouse_button(hand_idx);
                 self.click_anchor[hand_idx] = None;
                 self.last_sent_panel_uv[hand_idx] = None;
                 self.active_ui_slider[hand_idx] = None;
@@ -2409,14 +2496,6 @@ impl OverlayManager {
                 self.prev_secondary[hand_idx] = secondary_now;
                 continue;
             };
-            let raw_ray = Ray::from_openxr_pose(aim_pose);
-            let smooth_strength = (self.prefs.pointer_smoothing / 0.80).clamp(0.0, 1.0);
-            let ray = self.ray_filters[hand_idx].update(
-                now,
-                raw_ray,
-                smooth_strength,
-                hand.primary_trigger,
-            );
 
             // Continue dragging a captured UI slider along its surface plane even if the ray drifts
             // vertically off the track or slightly past the left/right edges.
@@ -2545,7 +2624,7 @@ impl OverlayManager {
                     }
 
                     // Grabbable floating UI panels
-                    if hand.grab_held && self.grab.is_none() {
+                    if can_start_grab[hand_idx] && self.grab.is_none() {
                         let new_grab = placements
                             .iter()
                             .find(|p| p.kind == kind)
@@ -2625,19 +2704,14 @@ impl OverlayManager {
                         .iter()
                         .find(|p| p.id == overlay_id)
                         .is_some_and(|p| p.interactive);
+                    let deadzone_px = self.click_deadzone_px(
+                        overlay_id,
+                        hit.distance,
+                        smooth_strength,
+                        hand.bare_hand.is_some(),
+                    );
                     if !interactive {
-                        if let Some(btn) = self.active_mouse_btn[hand_idx].take()
-                            && let Some((prev_id, prev_hit)) = self.hovered_panel[hand_idx]
-                        {
-                            self.pending_packets.push(OverlayClientPacket::Pointer(
-                                OverlayPointerEvent::Button {
-                                    overlay_id: prev_id,
-                                    uv: prev_hit.uv,
-                                    button: btn,
-                                    pressed: false,
-                                },
-                            ));
-                        }
+                        self.release_mouse_button(hand_idx);
                         self.click_anchor[hand_idx] = None;
                         self.last_sent_panel_uv[hand_idx] = None;
                     }
@@ -2666,7 +2740,7 @@ impl OverlayManager {
                     };
 
                     let move_locked = self.extras_for(overlay_id).move_locked;
-                    if hand.grab_held && self.grab.is_none() && !move_locked {
+                    if can_start_grab[hand_idx] && self.grab.is_none() && !move_locked {
                         self.settings_anchor_height_m = None;
                         let base_w = self
                             .panels
@@ -2704,7 +2778,7 @@ impl OverlayManager {
                                     hand_idx,
                                     overlay_id,
                                     hit.uv,
-                                    smooth_strength,
+                                    deadzone_px,
                                 );
                                 touch_targets[hand_idx] = Some((overlay_id, uv));
                             }
@@ -2728,7 +2802,7 @@ impl OverlayManager {
                                     hand_idx,
                                     overlay_id,
                                     hit.uv,
-                                    smooth_strength,
+                                    deadzone_px,
                                 )
                             } else {
                                 hit.uv
@@ -2787,7 +2861,7 @@ impl OverlayManager {
                                 if let Some(btn) = self.active_mouse_btn[hand_idx].take() {
                                     let release_uv = match self.click_anchor[hand_idx].take() {
                                         Some((anc_id, anc_uv, false))
-                                            if anc_id == overlay_id && smooth_strength > 0.01 =>
+                                            if anc_id == overlay_id && deadzone_px > 0.0 =>
                                         {
                                             anc_uv
                                         }
@@ -2818,18 +2892,7 @@ impl OverlayManager {
                     {
                         self.dismiss_popovers_by_press(side);
                     }
-                    if let Some(btn) = self.active_mouse_btn[hand_idx].take()
-                        && let Some((prev_id, prev_hit)) = self.hovered_panel[hand_idx]
-                    {
-                        self.pending_packets.push(OverlayClientPacket::Pointer(
-                            OverlayPointerEvent::Button {
-                                overlay_id: prev_id,
-                                uv: prev_hit.uv,
-                                button: btn,
-                                pressed: false,
-                            },
-                        ));
-                    }
+                    self.release_mouse_button(hand_idx);
                     self.click_anchor[hand_idx] = None;
                     self.last_sent_panel_uv[hand_idx] = None;
                     self.hovered_panel[hand_idx] = None;
@@ -6641,6 +6704,107 @@ mod tests {
             [("up", 1)],
             "overlay hidden"
         );
+    }
+
+    #[test]
+    fn bare_hand_clicks_where_it_points_and_grabs_with_the_fist() {
+        use crate::hand_gesture::test_hand::*;
+
+        let head = Pose {
+            orientation: Quat::IDENTITY,
+            position: Vec3::new(0.0, 1.6, 0.0),
+        };
+        let mut mgr = OverlayManager::new(true, UVec2::new(2560, 1440), 60, None);
+        mgr.handle_server_packet(
+            OverlayServerPacket::AvailableSources(vec![CaptureSourceInfo {
+                id: CaptureSourceId(0),
+                kind: CaptureSourceKind::Monitor,
+                title: "Display 1".into(),
+                resolution: UVec2::new(1920, 1080),
+                is_primary: true,
+                scale_state: None,
+            }]),
+            head,
+        );
+        mgr.toggle_visibility(head);
+
+        // Put the knuckle on the line from the right shoulder to the panel.
+        let shoulder = head.position + Vec3::new(0.17, -0.22, 0.08);
+        let center = mgr.panels[0].local_pose.position;
+        let knuckle = shoulder + (center - shoulder).normalize() * 0.45;
+        let hand = |offset: Vec3, index: Bend, others: Bend, gap: f32| HandOverlayInput {
+            bare_hand: Some(skeleton(
+                knuckle + offset,
+                Quat::IDENTITY,
+                index,
+                others,
+                gap,
+            )),
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        let mut step = |mgr: &mut OverlayManager, right: HandOverlayInput| {
+            now += Duration::from_millis(14);
+            let hands = [HandOverlayInput::default(), right];
+            let (_, packets) = mgr.update_interaction(now, head, hands, vec![], |_| None);
+            packets
+                .into_iter()
+                .filter_map(|p| match p {
+                    OverlayClientPacket::Pointer(OverlayPointerEvent::Button {
+                        uv,
+                        pressed,
+                        ..
+                    }) => Some((pressed, uv)),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let at = Vec3::ZERO;
+
+        // Click: pressed and released at the spot that was aimed at, although the hand drifts 3 mm.
+        assert!(step(&mut mgr, hand(at, STRAIGHT, RELAXED, 0.08)).is_empty());
+        let aimed = mgr.hovered_panel[1].unwrap().1.uv;
+        let drift = Vec3::new(0.002, -0.002, 0.0);
+        let mut clicks = step(&mut mgr, hand(at, PINCH, RELAXED, 0.01));
+        for _ in 0..10 {
+            clicks.extend(step(&mut mgr, hand(drift, PINCH, RELAXED, 0.01)));
+        }
+        clicks.extend(step(&mut mgr, hand(drift, STRAIGHT, RELAXED, 0.08)));
+        assert_eq!(clicks.iter().map(|c| c.0).collect::<Vec<_>>(), [true, false]);
+        assert!(clicks.iter().all(|c| c.1.distance(aimed) < 1e-4), "{clicks:?}");
+
+        // Losing the hand during a drag must not leave the mouse button down.
+        assert_eq!(step(&mut mgr, hand(at, PINCH, RELAXED, 0.01)).len(), 1);
+        let lost = step(&mut mgr, HandOverlayInput::default());
+        assert!(matches!(lost[..], [(false, _)]), "{lost:?}");
+
+        // A fist that arrives closed does not take the panel along.
+        let beside = Vec3::new(0.6, 0.0, 0.0);
+        step(&mut mgr, hand(beside, FIST, FIST, 0.03));
+        assert!(mgr.hovered_panel[1].is_none());
+        for _ in 0..30 {
+            step(&mut mgr, hand(at, FIST, FIST, 0.03));
+        }
+        assert!(mgr.hovered_panel[1].is_some() && mgr.grab.is_none());
+
+        // Closing it on the panel grabs and moves the panel without clicking.
+        step(&mut mgr, hand(at, RELAXED, RELAXED, 0.06));
+        assert!(step(&mut mgr, hand(at, FIST, FIST, 0.015)).is_empty());
+        assert!(mgr.grab.is_some());
+        let before = mgr.panels[0].local_pose.position;
+        for _ in 0..60 {
+            assert!(step(&mut mgr, hand(Vec3::X * 0.1, FIST, FIST, 0.015)).is_empty());
+        }
+        assert!(mgr.panels[0].local_pose.position.x > before.x + 0.1);
+
+        // Use while grabbing resizes, like grip + trigger on a controller.
+        let width = mgr.panels[0].width_meters;
+        step(&mut mgr, hand(Vec3::X * 0.1, PINCH, FIST, 0.01));
+        step(&mut mgr, hand(Vec3::new(0.1, 0.0, -0.1), PINCH, FIST, 0.01));
+        assert!(mgr.panels[0].width_meters > width + 0.1);
+
+        step(&mut mgr, hand(Vec3::X * 0.1, RELAXED, RELAXED, 0.06));
+        assert!(mgr.grab.is_none());
     }
 
     /// Both lasers on one panel must not fight over its desktop cursor: the hand that reached the

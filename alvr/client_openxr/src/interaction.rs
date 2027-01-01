@@ -1176,8 +1176,8 @@ fn read_scalar_button(
     }
 }
 
-/// Polls controller aim poses, wrist poses, trigger/grip/stick states, and hand-tracking pinch
-/// distances for client-side overlay interaction.
+/// Polls controller aim poses, wrist poses, trigger/grip/stick states, and the skeletons of bare
+/// hands for client-side overlay interaction.
 pub fn poll_overlay_hand_inputs(
     xr_session: &xr::Session<xr::OpenGlEs>,
     stage_reference_space: &xr::Space,
@@ -1198,31 +1198,18 @@ pub fn poll_overlay_hand_inputs(
                 loc.location_flags
                     .contains(SpaceLocationFlags::POSITION_VALID | SpaceLocationFlags::ORIENTATION_VALID)
             })
-            .map(|loc| crate::from_xr_pose(loc.pose))
-            .or_else(|| {
-                // Hand-tracking ergonomic pointing ray: INDEX_PROXIMAL (7) -> INDEX_TIP (10)
-                let joints = hand_data[idx].skeleton_joints?;
-                let origin = joints[7].position;
-                let dir = (joints[10].position - origin).normalize_or_zero();
-                if dir.length_squared() < 1e-4 {
-                    return Some(joints[1]);
-                }
-                let orientation = Quat::from_rotation_arc(Vec3::NEG_Z, dir).normalize();
-                Some(Pose {
-                    orientation,
-                    position: joints[10].position,
-                })
-            });
+            .map(|loc| crate::from_xr_pose(loc.pose));
 
         let wrist_pose = hand_data[idx]
             .grip_motion
             .map(|m| m.pose)
             .or_else(|| hand_data[idx].skeleton_joints.map(|j| j[1]));
 
-        // OpenXR hand joint indices: 5 = THUMB_TIP, 10 = INDEX_TIP
-        let hand_pinch_distance_m = hand_data[idx]
-            .skeleton_joints
-            .map(|j| j[5].position.distance(j[10].position));
+        // Same rule as for the motions sent to the server: with multimodal input a hand holding a
+        // controller has a skeleton too, without it a skeleton means that the hand is bare.
+        let bare_hand = hand_data[idx].skeleton_joints.filter(|_| {
+            !int_ctx.multimodal_hands_enabled || hand_data[idx].grip_motion.is_none()
+        });
 
         if idx == 0 {
             let trigger_value = read_scalar_button(xr_session, actions, *LEFT_TRIGGER_VALUE_ID);
@@ -1253,7 +1240,7 @@ pub fn poll_overlay_hand_inputs(
                 stick,
                 toggle_button,
                 quick_toggle_tap: right_click_press_mod,
-                hand_pinch_distance_m,
+                bare_hand,
             }
         } else {
             let trigger_value = read_scalar_button(xr_session, actions, *RIGHT_TRIGGER_VALUE_ID);
@@ -1281,7 +1268,7 @@ pub fn poll_overlay_hand_inputs(
                 stick,
                 toggle_button: false,
                 quick_toggle_tap: false,
-                hand_pinch_distance_m,
+                bare_hand,
             }
         }
     };

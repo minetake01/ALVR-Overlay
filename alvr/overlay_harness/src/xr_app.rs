@@ -297,7 +297,7 @@ impl Input {
                 stick,
                 toggle_button: idx == 0 && squeeze && b(&self.stick_click),
                 quick_toggle_tap: idx == 0 && b(&self.primary),
-                hand_pinch_distance_m: None,
+                bare_hand: None,
             };
         }
         Ok(out)

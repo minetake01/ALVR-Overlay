@@ -1,5 +1,6 @@
 pub mod feedback;
 pub mod geometry;
+pub mod hand_gesture;
 pub mod input_mask;
 pub mod laser;
 pub mod model;
@@ -17,6 +18,7 @@ pub use geometry::{
     cylinder_layer_pose, cylinder_radius, face_viewer, intersect_ray_panel, laser_beam_quad_pose,
     panel_size_meters, resolve_panel_world_pose, spawn_pose_in_front_of_head,
 };
+pub use hand_gesture::HandSkeleton;
 pub use input_mask::{HandSide, InputMaskState};
 pub use model::{OverlayAnchor, OverlayPanelConfig, OverlayShape};
 pub use prefs::{
