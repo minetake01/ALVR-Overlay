@@ -23,7 +23,23 @@ public:
         bool insertIDR
     );
 
+    bool SupportsAsyncStagedInput() const override;
+    uint32_t GetInputSlotCount() const override;
+    bool CopyToInputSlot(uint32_t slot, ID3D11Texture2D* pTexture) override;
+    void TransmitSlot(
+        uint32_t slot,
+        uint64_t presentationTime,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    ) override;
+
 private:
+    void ApplyDynamicReconfigureIfNeeded();
+    void DispatchPackets(
+        std::vector<std::vector<uint8_t>>& vPacket,
+        uint64_t targetTimestampNs,
+        bool insertIDR
+    );
     void FillEncodeConfig(
         NV_ENC_INITIALIZE_PARAMS& initializeParams,
         int refreshRate,

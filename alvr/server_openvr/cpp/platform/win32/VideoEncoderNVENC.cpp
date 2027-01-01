@@ -40,6 +40,7 @@ void VideoEncoderNVENC::Initialize() {
         m_NvNecoder = std::make_shared<NvEncoderD3D11>(
             m_pD3DRender->GetDevice(), m_renderWidth, m_renderHeight, format, 0
         );
+        m_NvNecoder->SetMinEncoderBuffers(2);
     } catch (NVENCException e) {
         throw MakeException(
             "NvEnc NvEncoderD3D11 failed. Code=%d %hs\n", e.getErrorCode(), e.what()
@@ -93,9 +94,7 @@ void VideoEncoderNVENC::Shutdown() {
     }
 }
 
-void VideoEncoderNVENC::Transmit(
-    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
-) {
+void VideoEncoderNVENC::ApplyDynamicReconfigureIfNeeded() {
     auto params = GetDynamicEncoderParams();
     if (params.updated) {
         m_bitrateInMBits = params.bitrate_bps / 1'000'000;
@@ -113,22 +112,11 @@ void VideoEncoderNVENC::Transmit(
         reconfigureParams.reInitEncodeParams = initializeParams;
         m_NvNecoder->Reconfigure(&reconfigureParams);
     }
+}
 
-    std::vector<std::vector<uint8_t>> vPacket;
-
-    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
-
-    ID3D11Texture2D* pInputTexture
-        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
-    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
-
-    NV_ENC_PIC_PARAMS picParams = {};
-    if (insertIDR) {
-        Debug("Inserting IDR frame.\n");
-        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
-    }
-    m_NvNecoder->EncodeFrame(vPacket, &picParams);
-
+void VideoEncoderNVENC::DispatchPackets(
+    std::vector<std::vector<uint8_t>>& vPacket, uint64_t targetTimestampNs, bool insertIDR
+) {
     for (std::vector<uint8_t>& packet : vPacket) {
         uint8_t* buf = packet.data();
         int len = (int)packet.size();
@@ -158,6 +146,66 @@ void VideoEncoderNVENC::Transmit(
 
         ParseFrameNals(m_codec, buf, len, targetTimestampNs, insertIDR);
     }
+}
+
+bool VideoEncoderNVENC::SupportsAsyncStagedInput() const {
+    return m_NvNecoder && m_NvNecoder->GetEncoderBufferCount() >= 2;
+}
+
+uint32_t VideoEncoderNVENC::GetInputSlotCount() const {
+    return m_NvNecoder ? m_NvNecoder->GetEncoderBufferCount() : 1;
+}
+
+bool VideoEncoderNVENC::CopyToInputSlot(uint32_t slot, ID3D11Texture2D* pTexture) {
+    if (!m_NvNecoder || !pTexture) {
+        return false;
+    }
+    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetInputFrame(slot);
+    if (!encoderInputFrame || !encoderInputFrame->inputPtr) {
+        return false;
+    }
+    ID3D11Texture2D* pInputTexture
+        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
+    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+    m_pD3DRender->GetContext()->Flush();
+    return true;
+}
+
+void VideoEncoderNVENC::TransmitSlot(
+    uint32_t slot, uint64_t /*presentationTime*/, uint64_t targetTimestampNs, bool insertIDR
+) {
+    ApplyDynamicReconfigureIfNeeded();
+
+    std::vector<std::vector<uint8_t>> vPacket;
+    NV_ENC_PIC_PARAMS picParams = {};
+    if (insertIDR) {
+        Debug("Inserting IDR frame.\n");
+        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+    }
+    m_NvNecoder->EncodeFrameAtSlot(slot, vPacket, &picParams);
+    DispatchPackets(vPacket, targetTimestampNs, insertIDR);
+}
+
+void VideoEncoderNVENC::Transmit(
+    ID3D11Texture2D* pTexture, uint64_t presentationTime, uint64_t targetTimestampNs, bool insertIDR
+) {
+    ApplyDynamicReconfigureIfNeeded();
+
+    std::vector<std::vector<uint8_t>> vPacket;
+
+    const NvEncInputFrame* encoderInputFrame = m_NvNecoder->GetNextInputFrame();
+
+    ID3D11Texture2D* pInputTexture
+        = reinterpret_cast<ID3D11Texture2D*>(encoderInputFrame->inputPtr);
+    m_pD3DRender->GetContext()->CopyResource(pInputTexture, pTexture);
+
+    NV_ENC_PIC_PARAMS picParams = {};
+    if (insertIDR) {
+        Debug("Inserting IDR frame.\n");
+        picParams.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR;
+    }
+    m_NvNecoder->EncodeFrame(vPacket, &picParams);
+    DispatchPackets(vPacket, targetTimestampNs, insertIDR);
 }
 
 void VideoEncoderNVENC::FillEncodeConfig(

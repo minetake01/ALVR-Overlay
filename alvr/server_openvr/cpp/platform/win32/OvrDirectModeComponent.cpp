@@ -339,9 +339,12 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     m_pD3DRender->GetContext()->Flush();
 
     if (m_pEncoder) {
-        // Wait for the encoder to be ready.  This is important because the encoder thread
-        // blocks on transmit which uses our shared d3d context (which is not thread safe).
-        m_pEncoder->WaitForEncode();
+        // For synchronous encoders, wait for the encoder thread before touching the shared D3D11
+        // context. Async double-buffered encoders (NVENC) perform D3D11 CopyResource on this
+        // thread into a free slot so syncTexture can be released immediately.
+        if (!m_pEncoder->SupportsAsyncStagedInput()) {
+            m_pEncoder->WaitForEncode();
+        }
 
         std::string debugText;
 
@@ -361,6 +364,8 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             debugText
         );
 
-        m_pD3DRender->GetContext()->Flush();
+        if (!m_pEncoder->SupportsAsyncStagedInput()) {
+            m_pD3DRender->GetContext()->Flush();
+        }
     }
 }

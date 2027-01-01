@@ -343,8 +343,9 @@ void NvEncoder::CreateEncoder(const NV_ENC_INITIALIZE_PARAMS* pEncoderParams)
     m_nMaxEncodeWidth = m_initializeParams.maxEncodeWidth;
     m_nMaxEncodeHeight = m_initializeParams.maxEncodeHeight;
 
-    m_nEncoderBuffer = m_encodeConfig.frameIntervalP + m_encodeConfig.rcParams.lookaheadDepth + m_nExtraOutputDelay;
-    m_nOutputDelay = m_nEncoderBuffer - 1;
+    int32_t requiredBuffers = m_encodeConfig.frameIntervalP + m_encodeConfig.rcParams.lookaheadDepth + m_nExtraOutputDelay;
+    m_nOutputDelay = requiredBuffers - 1;
+    m_nEncoderBuffer = (requiredBuffers > m_nMinEncoderBuffers) ? requiredBuffers : m_nMinEncoderBuffers;
 
     if (!m_bOutputInVideoMemory)
     {
@@ -490,6 +491,85 @@ void NvEncoder::EncodeFrame(std::vector<std::vector<uint8_t>> &vPacket, NV_ENC_P
     else
     {
         NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+    }
+}
+
+void NvEncoder::EncodeFrameAtSlot(
+    uint32_t slot,
+    std::vector<std::vector<uint8_t>>& vPacket,
+    NV_ENC_PIC_PARAMS* pPicParams
+)
+{
+    vPacket.clear();
+    if (!IsHWEncoderInitialized())
+    {
+        NVENC_THROW_ERROR("Encoder device not found", NV_ENC_ERR_NO_ENCODE_DEVICE);
+    }
+
+    const uint32_t bfrIdx = slot % m_nEncoderBuffer;
+    MapResources(bfrIdx);
+
+    NV_ENC_PIC_PARAMS picParams = {};
+    if (pPicParams)
+    {
+        picParams = *pPicParams;
+    }
+    picParams.version = NV_ENC_PIC_PARAMS_VER;
+    picParams.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
+    picParams.inputBuffer = m_vMappedInputBuffers[bfrIdx];
+    picParams.bufferFmt = GetPixelFormat();
+    picParams.inputWidth = GetEncodeWidth();
+    picParams.inputHeight = GetEncodeHeight();
+    picParams.outputBitstream = m_vBitstreamOutputBuffer[bfrIdx];
+    picParams.completionEvent = GetCompletionEvent(bfrIdx);
+
+    NVENCSTATUS nvStatus = m_nvenc.nvEncEncodePicture(m_hEncoder, &picParams);
+    if (nvStatus != NV_ENC_SUCCESS && nvStatus != NV_ENC_ERR_NEED_MORE_INPUT)
+    {
+        if (m_vMappedInputBuffers[bfrIdx])
+        {
+            m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx]);
+            m_vMappedInputBuffers[bfrIdx] = nullptr;
+        }
+        NVENC_THROW_ERROR("nvEncEncodePicture API failed", nvStatus);
+    }
+
+    WaitForCompletionEvent(bfrIdx);
+
+    NV_ENC_LOCK_BITSTREAM lockBitstreamData = { NV_ENC_LOCK_BITSTREAM_VER };
+    lockBitstreamData.outputBitstream = m_vBitstreamOutputBuffer[bfrIdx];
+    lockBitstreamData.doNotWait = false;
+    NVENC_API_CALL(m_nvenc.nvEncLockBitstream(m_hEncoder, &lockBitstreamData));
+
+    uint8_t* pData = (uint8_t*)lockBitstreamData.bitstreamBufferPtr;
+    vPacket.emplace_back();
+    if ((m_initializeParams.encodeGUID == NV_ENC_CODEC_AV1_GUID) && (m_bUseIVFContainer))
+    {
+        if (m_bWriteIVFFileHeader)
+        {
+            m_IVFUtils.WriteFileHeader(
+                vPacket[0],
+                MAKE_FOURCC('A', 'V', '0', '1'),
+                m_initializeParams.encodeWidth,
+                m_initializeParams.encodeHeight,
+                m_initializeParams.frameRateNum,
+                m_initializeParams.frameRateDen,
+                0xFFFF
+            );
+            m_bWriteIVFFileHeader = false;
+        }
+        m_IVFUtils.WriteFrameHeader(
+            vPacket[0], lockBitstreamData.bitstreamSizeInBytes, lockBitstreamData.outputTimeStamp
+        );
+    }
+    vPacket[0].insert(vPacket[0].end(), &pData[0], &pData[lockBitstreamData.bitstreamSizeInBytes]);
+
+    NVENC_API_CALL(m_nvenc.nvEncUnlockBitstream(m_hEncoder, lockBitstreamData.outputBitstream));
+
+    if (m_vMappedInputBuffers[bfrIdx])
+    {
+        NVENC_API_CALL(m_nvenc.nvEncUnmapInputResource(m_hEncoder, m_vMappedInputBuffers[bfrIdx]));
+        m_vMappedInputBuffers[bfrIdx] = nullptr;
     }
 }
 

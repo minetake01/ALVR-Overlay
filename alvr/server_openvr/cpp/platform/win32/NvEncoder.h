@@ -254,6 +254,28 @@ public:
     *  @brief This function returns the number of allocated buffers.
     */
     uint32_t GetEncoderBufferCount() const { return m_nEncoderBuffer; }
+
+    /**
+    *  @brief Sets the minimum number of input/output buffer slots allocated without adding
+    *         extra output frame delay (allows pipelined D3D11 staging while encoding another slot).
+    */
+    void SetMinEncoderBuffers(int32_t minBuffers) { m_nMinEncoderBuffers = minBuffers; }
+
+    /**
+    *  @brief Returns the registered input frame for an explicit buffer slot.
+    */
+    const NvEncInputFrame* GetInputFrame(uint32_t slot) const {
+        return &m_vInputFrames[slot % m_nEncoderBuffer];
+    }
+
+    /**
+    *  @brief Encodes and immediately retrieves the packet for an explicit zero-delay buffer slot.
+    */
+    void EncodeFrameAtSlot(
+        uint32_t slot,
+        std::vector<std::vector<uint8_t>>& vPacket,
+        NV_ENC_PIC_PARAMS* pPicParams = nullptr
+    );
 protected:
 
     /**
@@ -427,6 +449,7 @@ protected:
     int32_t m_iGot = 0;
     int32_t m_nEncoderBuffer = 0;
     int32_t m_nOutputDelay = 0;
+    int32_t m_nMinEncoderBuffers = 1;
     IVFUtils m_IVFUtils;
     bool m_bWriteIVFFileHeader = true;
     bool m_bUseIVFContainer = true;

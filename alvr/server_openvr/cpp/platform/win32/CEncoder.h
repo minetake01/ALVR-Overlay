@@ -9,9 +9,13 @@
 #include "VideoEncoderNVENC.h"
 #include "VideoEncoderVPL.h"
 #include "alvr_server/Utils.h"
+#include <condition_variable>
 #include <d3d11.h>
 #include <d3d11_1.h>
+#include <deque>
 #include <map>
+#include <mutex>
+#include <vector>
 #include <wincodec.h>
 #include <wincodecsdk.h>
 #include <wrl.h>
@@ -62,6 +66,8 @@ public:
 
     void WaitForEncode();
 
+    bool SupportsAsyncStagedInput() const;
+
     void OnStreamStart();
 
     void InsertIDR();
@@ -69,11 +75,29 @@ public:
     void CaptureFrame();
 
 private:
+    struct StagedFrame {
+        uint32_t slot;
+        uint64_t presentationTime;
+        uint64_t targetTimestampNs;
+    };
+
     CThreadEvent m_newFrameReady, m_encodeFinished;
     std::shared_ptr<VideoEncoder> m_videoEncoder;
     bool m_bExiting;
     uint64_t m_presentationTime;
     uint64_t m_targetTimestampNs;
+
+    // Double-buffered async staged input state (used when m_videoEncoder->SupportsAsyncStagedInput())
+    bool m_asyncStagedInput = false;
+    uint32_t m_slotCount = 1;
+    uint32_t m_nextWriteSlot = 0;
+    bool m_hasStagedFrame = false;
+    StagedFrame m_pendingStaged = {};
+    std::mutex m_queueMutex;
+    std::condition_variable m_queueCv;
+    std::condition_variable m_slotFreeCv;
+    std::vector<bool> m_slotInUse;
+    std::deque<StagedFrame> m_frameQueue;
 
     std::shared_ptr<FrameRender> m_FrameRender;
 
