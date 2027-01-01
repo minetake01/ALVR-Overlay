@@ -72,6 +72,7 @@ pub struct StatisticsManager {
     /// They describe the main game-video stream.
     telemetry_video_packets_sum: usize,
     telemetry_video_bytes_sum: usize,
+    last_pc_upscale_ms: f32,
     pending_telemetry_snapshot: Option<StreamMetricsSnapshot>,
 }
 
@@ -108,7 +109,18 @@ impl StatisticsManager {
             last_telemetry_instant: Instant::now(),
             telemetry_video_packets_sum: 0,
             telemetry_video_bytes_sum: 0,
+            last_pc_upscale_ms: 0.0,
             pending_telemetry_snapshot: None,
+        }
+    }
+
+    pub fn report_pc_upscale_time_ms(&mut self, ms: f32) {
+        if ms.is_finite() && ms >= 0.0 {
+            self.last_pc_upscale_ms = if self.last_pc_upscale_ms <= 0.0 {
+                ms
+            } else {
+                self.last_pc_upscale_ms * 0.8 + ms * 0.2
+            };
         }
     }
 
@@ -270,6 +282,7 @@ impl StatisticsManager {
                         video_bitrate_mbps: telemetry_mbits_per_sec,
                         throughput_mbps,
                         video_packets_per_sec: telemetry_packets_per_sec,
+                        pc_upscale_ms: self.last_pc_upscale_ms,
                     });
 
                 self.telemetry_video_packets_sum = 0;

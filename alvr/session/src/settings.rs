@@ -680,6 +680,77 @@ pub struct UpscalingConfig {
     pub upscale_factor: f32,
 }
 
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[schema(gui = "button_group")]
+pub enum PcUpscalingMethod {
+    #[schema(strings(
+        display_name = "FSR 1 (D3D11)",
+        help = "Fast single-frame spatial upscaling (EASU + RCAS) on D3D11 (<0.3 ms). Works on all GPUs with no model download."
+    ))]
+    Fsr1,
+    #[schema(strings(
+        display_name = "VASS 1.3 (Vulkan NN)",
+        help = "Temporal neural upscaling + anti-aliasing (AmplifiedFrames VASS 1.3) with Halton pose jitter. Requires opt-in model download (FSL-1.1-MIT)."
+    ))]
+    Vass13,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+#[schema(gui = "button_group")]
+pub enum VassComputePath {
+    #[schema(strings(
+        display_name = "Auto",
+        help = "Runs a quick GPU verification at startup and uses Matrix if identical and faster, otherwise Compatibility."
+    ))]
+    Auto,
+    #[schema(strings(
+        display_name = "Compatibility (FP16)",
+        help = "FP16 compute path without cooperative matrix instructions. Works on most Vulkan 1.3 GPUs."
+    ))]
+    Compatibility,
+    #[schema(strings(
+        display_name = "Matrix (CoopMat)",
+        help = "Uses VK_KHR_cooperative_matrix for ~2x faster inference on supported GPUs."
+    ))]
+    Matrix,
+}
+
+#[derive(SettingsSchema, Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct PcUpscalingConfig {
+    #[schema(flag = "steamvr-restart")]
+    pub method: PcUpscalingMethod,
+
+    #[schema(strings(
+        display_name = "Render scale (pixel %)",
+        help = "Game rendering pixel percentage relative to transcoding_view_resolution. 50% = ~71% per axis, 64% = 80% per axis, 100% = native AA/RCAS. Automatically adapts to any connected headset."
+    ))]
+    #[schema(gui(slider(min = 25, max = 100, step = 1)), suffix = "%")]
+    #[schema(flag = "steamvr-restart")]
+    pub render_scale_percent: u32,
+
+    #[schema(strings(
+        display_name = "Sharpness (RCAS)",
+        help = "Contrast-adaptive sharpening applied after upscaling (0.0 = off, 1.0 = max)."
+    ))]
+    #[schema(gui(slider(min = 0.0, max = 1.0, step = 0.05)))]
+    #[schema(flag = "steamvr-restart")]
+    pub sharpness: f32,
+
+    #[schema(strings(
+        display_name = "Pose jitter (VASS)",
+        help = "Sub-pixel Halton HMD pose jitter for temporal multi-frame super-resolution and anti-aliasing (VASS 1.3 only)."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub pose_jitter: bool,
+
+    #[schema(strings(
+        display_name = "VASS compute path",
+        help = "Vulkan compute path for VASS 1.3. Auto verifies Matrix against Compatibility before enabling."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub vass_compute_path: VassComputePath,
+}
+
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
 pub struct VideoConfig {
     #[schema(flag = "real-time")]
@@ -770,6 +841,14 @@ For eye-tracked foveation, enable Headset > Face tracking > Sink > Eye-tracked f
 
     #[schema(strings(help = "Snapdragon Game Super Resolution client-side upscaling"))]
     pub upscaling: Switch<UpscalingConfig>,
+
+    #[cfg_attr(not(target_os = "windows"), schema(flag = "hidden"))]
+    #[schema(strings(
+        display_name = "PC-side upscaling & AA",
+        help = "Renders the VR game at a lower resolution and upscales on the PC GPU before encoding. Adds zero load on the headset and works with all headsets."
+    ))]
+    #[schema(flag = "steamvr-restart")]
+    pub pc_upscaling: Switch<PcUpscalingConfig>,
 }
 
 #[derive(SettingsSchema, Serialize, Deserialize, Clone)]
@@ -1727,6 +1806,20 @@ pub fn session_settings_default() -> SettingsDefault {
                     edge_threshold: 4.0,
                     edge_sharpness: 2.0,
                     upscale_factor: 1.5,
+                },
+            },
+            pc_upscaling: SwitchDefault {
+                enabled: false,
+                content: PcUpscalingConfigDefault {
+                    method: PcUpscalingMethodDefault {
+                        variant: PcUpscalingMethodDefaultVariant::Fsr1,
+                    },
+                    render_scale_percent: 64,
+                    sharpness: 0.25,
+                    pose_jitter: true,
+                    vass_compute_path: VassComputePathDefault {
+                        variant: VassComputePathDefaultVariant::Auto,
+                    },
                 },
             },
             adapter_index: 0,

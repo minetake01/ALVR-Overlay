@@ -2731,7 +2731,14 @@ pub fn render_metrics_panel(
     } else {
         "Idle".into()
     };
-    let footer = format!("HMD {hmd_s}   •   PC {pc_s}   •   Overlay Atlas {atlas_s}   •   {active_panels} Panel(s)");
+    let footer = if latest.pc_upscale_ms > 0.01 {
+        format!(
+            "HMD {hmd_s}  •  PC {pc_s}  •  SR {:.2}ms  •  Atlas {atlas_s}  •  {active_panels} Panel(s)",
+            latest.pc_upscale_ms
+        )
+    } else {
+        format!("HMD {hmd_s}   •   PC {pc_s}   •   Overlay Atlas {atlas_s}   •   {active_panels} Panel(s)")
+    };
     canvas.draw_text_in_rect(&footer, 0.04 * w, 0.905 * h, 0.92 * w, 0.07 * h, 14.0, FontWeight::Regular, Rgba::TEXT_MUTED, true);
 
     canvas.pixels

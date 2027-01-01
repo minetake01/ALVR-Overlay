@@ -260,6 +260,17 @@ pub fn compute_restart_settings_hash(
     saturation.to_bits().hash(&mut h);
     gamma.to_bits().hash(&mut h);
     sharpening.to_bits().hash(&mut h);
+    // PC-side upscaling
+    if let Switch::Enabled(pc_up) = &settings.video.pc_upscaling {
+        true.hash(&mut h);
+        (pc_up.method as u32).hash(&mut h);
+        pc_up.render_scale_percent.hash(&mut h);
+        pc_up.sharpness.to_bits().hash(&mut h);
+        pc_up.pose_jitter.hash(&mut h);
+        (pc_up.vass_compute_path as u32).hash(&mut h);
+    } else {
+        false.hash(&mut h);
+    }
     // Controllers
     controllers_enabled.hash(&mut h);
     controller_is_tracker.hash(&mut h);
@@ -658,13 +669,32 @@ fn connection_pipeline(
         }
     }
 
-    let emulated_headset_view_resolution = get_view_res(
-        initial_settings
-            .video
-            .emulated_headset_view_resolution
-            .clone(),
-        streaming_caps.default_view_resolution,
-    );
+    let emulated_headset_view_resolution =
+        if let Switch::Enabled(pc_up) = &initial_settings.video.pc_upscaling {
+            let linear_scale = (pc_up.render_scale_percent.clamp(25, 100) as f32 / 100.0).sqrt();
+            let auto_res = UVec2::new(
+                align32((transcoding_view_resolution.x as f32 * linear_scale).max(256.0)),
+                align32((transcoding_view_resolution.y as f32 * linear_scale).max(256.0)),
+            );
+            info!(
+                "PC-side upscaling enabled ({:?}): auto game render resolution {}x{} -> transcoding {}x{} (pixel scale {}%)",
+                pc_up.method,
+                auto_res.x,
+                auto_res.y,
+                transcoding_view_resolution.x,
+                transcoding_view_resolution.y,
+                pc_up.render_scale_percent
+            );
+            auto_res
+        } else {
+            get_view_res(
+                initial_settings
+                    .video
+                    .emulated_headset_view_resolution
+                    .clone(),
+                streaming_caps.default_view_resolution,
+            )
+        };
 
     let fps = {
         let mut best_match = 0_f32;

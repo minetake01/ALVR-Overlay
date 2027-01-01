@@ -117,6 +117,7 @@ impl FakeServer {
             video_bitrate_mbps: 120.0,
             throughput_mbps: 118.0,
             video_packets_per_sec: 1400,
+            pc_upscale_ms: 0.0,
         }
     }
 

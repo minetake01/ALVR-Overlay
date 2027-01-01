@@ -522,6 +522,12 @@ impl ServerCoreContext {
         }
     }
 
+    pub fn report_pc_upscale_time_ms(&self, ms: f32) {
+        if let Some(stats) = &mut *self.connection_context.statistics_manager.write() {
+            stats.report_pc_upscale_time_ms(ms);
+        }
+    }
+
     pub fn report_present(&self, target_timestamp: Duration, offset: Duration) {
         dbg_server_core!("report_present");
 

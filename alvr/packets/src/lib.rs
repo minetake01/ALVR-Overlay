@@ -173,6 +173,8 @@ pub struct StreamMetricsSnapshot {
     pub video_bitrate_mbps: f32,
     pub throughput_mbps: f32,
     pub video_packets_per_sec: u32,
+    #[serde(default)]
+    pub pc_upscale_ms: f32,
 }
 
 #[derive(Serialize, Deserialize)]
