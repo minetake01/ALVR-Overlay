@@ -77,6 +77,10 @@ fn main() {
         .include("cpp");
 
     if platform_name == "windows" {
+        let vulkan_headers = get_vulkan_headers_path();
+        assert!(vulkan_headers.exists());
+        build.include(vulkan_headers);
+
         build
             .debug(false) // This is because we cannot link to msvcrtd (see below)
             .flag("/permissive-")
@@ -130,6 +134,7 @@ fn main() {
         build.define("ONEVPL_EXPERIMENTAL", None);
         build.include(vpl_include_path);
         println!("cargo:rustc-link-lib=vpl");
+        println!("cargo:rustc-link-lib=d3dcompiler");
     }
 
     build.compile("bindings");

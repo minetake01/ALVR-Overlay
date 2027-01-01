@@ -16,6 +16,7 @@
 #include <windows.h>
 
 #include "FFR.h"
+#include "PcUpscaler.h"
 #include "alvr_server/openvr_driver_wrap.h"
 #include "d3d-render-utils/RenderPipelineYUV.h"
 #include "shared/d3drender.h"
@@ -56,6 +57,7 @@ public:
         vr::VRTextureBounds_t bounds[][2],
         vr::HmdMatrix34_t poses[],
         int layerCount,
+        uint32_t layer0Pid,
         bool recentering,
         uint64_t targetTimestampNs,
         const std::string& message,
@@ -109,6 +111,8 @@ private:
 
     std::unique_ptr<FFR> m_ffr;
     bool enableFFE;
+
+    std::unique_ptr<PcUpscaler> m_pcUpscaler;
 
     std::unique_ptr<d3d_render_utils::RenderPipelineYUV> m_yuvPipeline;
 

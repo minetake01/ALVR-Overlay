@@ -120,6 +120,13 @@ struct Settings {
     float m_gamma;
     float m_sharpening;
 
+    bool m_enablePcUpscaling;
+    unsigned int m_pcUpscalingMethod;   // 0 = FSR1 (D3D11), 1 = VASS 1.3 (Vulkan NN)
+    float m_pcUpscalingSharpness;       // 0.0 .. 1.0
+    bool m_pcUpscalingPoseJitter;
+    unsigned int m_pcUpscalingVassPath; // 0 = Auto, 1 = Compatibility, 2 = Matrix
+    char m_pcUpscalingAssetsDir[1024];
+
     int m_codec;
     int m_h264Profile;
     bool m_use10bitEncoder;
@@ -228,6 +235,10 @@ extern "C" void ShutdownRuntime();
 extern "C" unsigned long long PathStringToHash(const char* path);
 extern "C" void ReportPresent(unsigned long long timestamp_ns, unsigned long long offset_ns);
 extern "C" void ReportComposed(unsigned long long timestamp_ns, unsigned long long offset_ns);
+extern "C" void ReportPcUpscaleTimeMs(float ms);
+extern "C" void UpdatePcUpscaleJitterState(
+    bool active, unsigned int eyeWidth, unsigned int eyeHeight, bool advancePhase
+);
 extern "C" FfiDynamicEncoderParams GetDynamicEncoderParams();
 extern "C" FfiFoveationCenters GetEyeTrackedFoveationCenters(unsigned long long targetTimestampNs);
 extern "C" void ReportEncoderFoveationCenters(

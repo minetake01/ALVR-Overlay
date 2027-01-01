@@ -46,6 +46,7 @@ public:
         vr::VRTextureBounds_t bounds[][2],
         vr::HmdMatrix34_t poses[],
         int layerCount,
+        uint32_t layer0Pid,
         bool recentering,
         uint64_t presentationTime,
         uint64_t targetTimestampNs,

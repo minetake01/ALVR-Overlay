@@ -287,6 +287,7 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
     ComPtr<ID3D11Texture2D> Texture[MAX_LAYERS][2];
     vr::VRTextureBounds_t bounds[MAX_LAYERS][2];
     vr::HmdMatrix34_t poses[MAX_LAYERS];
+    uint32_t layer0Pid = 0;
 
     for (uint32_t i = 0; i < layerCount; i++) {
         // Find left eye texture.
@@ -302,6 +303,9 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
                 leftEyeTexture
             );
         } else {
+            if (i == 0) {
+                layer0Pid = it->second.first->pid;
+            }
             Texture[i][0] = it->second.first->textures[it->second.second];
             D3D11_TEXTURE2D_DESC desc;
             Texture[i][0]->GetDesc(&desc);
@@ -349,6 +353,7 @@ void OvrDirectModeComponent::CopyTexture(uint32_t layerCount) {
             bounds,
             poses,
             layerCount,
+            layer0Pid,
             false,
             presentationTime,
             submitFrameIndex,

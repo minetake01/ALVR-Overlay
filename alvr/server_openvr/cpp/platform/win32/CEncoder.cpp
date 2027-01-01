@@ -103,6 +103,7 @@ bool CEncoder::CopyToStaging(
     vr::VRTextureBounds_t bounds[][2],
     vr::HmdMatrix34_t poses[],
     int layerCount,
+    uint32_t layer0Pid,
     bool recentering,
     uint64_t presentationTime,
     uint64_t targetTimestampNs,
@@ -114,7 +115,8 @@ bool CEncoder::CopyToStaging(
     m_FrameRender->Startup();
 
     m_FrameRender->RenderFrame(
-        pTexture, bounds, poses, layerCount, recentering, targetTimestampNs, message, debugText
+        pTexture, bounds, poses, layerCount, layer0Pid, recentering, targetTimestampNs, message,
+        debugText
     );
     return true;
 }

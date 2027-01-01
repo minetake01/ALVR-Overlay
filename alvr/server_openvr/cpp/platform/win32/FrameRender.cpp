@@ -535,6 +535,9 @@ bool FrameRender::Startup() {
         m_pStagingTexture = yuvTexture;
     }
 
+    m_pcUpscaler = std::make_unique<PcUpscaler>();
+    m_pcUpscaler->Initialize(m_pD3DRender->GetDevice(), m_pD3DRender->GetContext());
+
     Debug("Staging Texture created\n");
 
     return true;
@@ -557,11 +560,31 @@ bool FrameRender::RenderFrame(
     vr::VRTextureBounds_t bounds[][2],
     vr::HmdMatrix34_t poses[],
     int layerCount,
+    uint32_t layer0Pid,
     bool recentering,
     uint64_t targetTimestampNs,
     const std::string& message,
     const std::string& debugText
 ) {
+    // Run PC-side pre-encode upscaling on layer 0 before binding render targets.
+    ID3D11Texture2D* upscaledLayer0[2] = { nullptr, nullptr };
+    vr::VRTextureBounds_t upscaledBounds0[2] = {};
+    bool hasUpscaledLayer0 = false;
+    if (m_pcUpscaler && m_pcUpscaler->IsEnabled() && layerCount > 0 && pTexture[0][0]
+        && pTexture[0][1]) {
+        hasUpscaledLayer0 = m_pcUpscaler->ProcessLayer0(
+            pTexture[0],
+            bounds[0],
+            layer0Pid,
+            poses[0],
+            m_viewProj,
+            Settings_Instance()->m_renderWidth / 2,
+            Settings_Instance()->m_renderHeight,
+            upscaledLayer0,
+            upscaledBounds0
+        );
+    }
+
     // Set render target
     m_pD3DRender->GetContext()->OMSetRenderTargets(1, m_pRenderTargetView.GetAddressOf(), NULL);
 
@@ -617,6 +640,11 @@ bool FrameRender::RenderFrame(
             textures[1] = (ID3D11Texture2D*)m_recenterTexture.Get();
             bound[0].uMin = bound[0].vMin = bound[1].uMin = bound[1].vMin = 0.0f;
             bound[0].uMax = bound[0].vMax = bound[1].uMax = bound[1].vMax = 1.0f;
+        } else if (i == 0 && hasUpscaledLayer0) {
+            textures[0] = upscaledLayer0[0];
+            textures[1] = upscaledLayer0[1];
+            bound[0] = upscaledBounds0[0];
+            bound[1] = upscaledBounds0[1];
         } else {
             textures[0] = pTexture[i][0];
             textures[1] = pTexture[i][1];

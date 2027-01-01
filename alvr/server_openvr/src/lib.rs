@@ -18,6 +18,7 @@ use bindings::*;
 use alvr_common::{
     BUTTON_INFO, HAND_LEFT_ID, HAND_RIGHT_ID, HAND_TRACKER_LEFT_ID, HAND_TRACKER_RIGHT_ID, HEAD_ID,
     Pose, ViewParams, error,
+    glam::Quat,
     parking_lot::{Mutex, RwLock},
     settings_schema::Switch,
     warn,
@@ -29,13 +30,19 @@ use alvr_server_core::{
 };
 use alvr_session::{
     BodyTrackingSinkConfig, CodecType, ControllersConfig, ControllersEmulationMode,
+    PcUpscalingMethod, VassComputePath,
 };
 use foveated_encoding::EyeTrackedFoveation;
 use std::{
     collections::VecDeque,
     ffi::{CString, OsStr, c_char, c_void},
+    path::PathBuf,
     ptr,
-    sync::{Once, mpsc},
+    sync::{
+        Once,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+        mpsc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -51,6 +58,56 @@ static EYE_TRACKED_FOVEATION: Mutex<Option<EyeTrackedFoveation>> = Mutex::new(No
 static EVENT_LOOP_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static IDLE_INIT_HANDLE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 static FACTORY_INIT_DATA: Mutex<Option<FactoryInitData>> = Mutex::new(None);
+static CONFIG_DIR: RwLock<Option<PathBuf>> = RwLock::new(None);
+
+static PC_UPSCALE_JITTER_ACTIVE: AtomicBool = AtomicBool::new(false);
+static PC_UPSCALE_JITTER_EYE_W: AtomicU32 = AtomicU32::new(0);
+static PC_UPSCALE_JITTER_EYE_H: AtomicU32 = AtomicU32::new(0);
+static PC_UPSCALE_JITTER_PHASE: AtomicU32 = AtomicU32::new(0);
+
+const PC_UPSCALE_JITTER_PHASES: u32 = 8;
+
+fn halton_sequence(mut index: u32, base: u32) -> f64 {
+    let mut f = 1.0_f64;
+    let mut r = 0.0_f64;
+    while index > 0 {
+        f /= base as f64;
+        r += f * (index % base) as f64;
+        index /= base;
+    }
+    r
+}
+
+fn apply_pc_upscale_pose_jitter(orientation: Quat) -> Quat {
+    if !PC_UPSCALE_JITTER_ACTIVE.load(Ordering::Relaxed) {
+        return orientation;
+    }
+    let eye_w = PC_UPSCALE_JITTER_EYE_W.load(Ordering::Relaxed);
+    let eye_h = PC_UPSCALE_JITTER_EYE_H.load(Ordering::Relaxed);
+    if eye_w == 0 || eye_h == 0 {
+        return orientation;
+    }
+
+    let fov = LOCAL_VIEW_PARAMS.read()[0].fov;
+    let dx = (fov.right.tan() as f64) - (fov.left.tan() as f64);
+    let dy = (fov.up.tan() as f64) - (fov.down.tan() as f64);
+    if dx <= 1e-6 || dy <= 1e-6 {
+        return orientation;
+    }
+
+    let tan_x = dx / eye_w as f64;
+    let tan_y = dy / eye_h as f64;
+
+    let phase = (PC_UPSCALE_JITTER_PHASE.load(Ordering::Relaxed) % PC_UPSCALE_JITTER_PHASES) + 1;
+    let jx = halton_sequence(phase, 2) - 0.5;
+    let jy = halton_sequence(phase, 3) - 0.5;
+
+    let yaw = (jx * tan_x).atan() as f32;
+    let pitch = (jy * tan_y).atan() as f32;
+    let q_jitter = Quat::from_rotation_y(yaw) * Quat::from_rotation_x(pitch);
+
+    (orientation * q_jitter).normalize()
+}
 
 struct FactoryInitData {
     filesystem_layout: afs::Layout,
@@ -122,6 +179,46 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
             (false, 0.0, 0.0, 0.0, 0.0, 0.0)
         };
 
+    let (
+        enable_pc_upscaling,
+        pc_upscaling_method,
+        pc_upscaling_sharpness,
+        pc_upscaling_pose_jitter,
+        pc_upscaling_vass_path,
+    ) = if let Switch::Enabled(config) = &video.pc_upscaling {
+        (
+            true,
+            match config.method {
+                PcUpscalingMethod::Fsr1 => 0_u32,
+                PcUpscalingMethod::Vass13 => 1_u32,
+            },
+            config.sharpness.clamp(0.0, 1.0),
+            config.pose_jitter,
+            match config.vass_compute_path {
+                VassComputePath::Auto => 0_u32,
+                VassComputePath::Compatibility => 1_u32,
+                VassComputePath::Matrix => 2_u32,
+            },
+        )
+    } else {
+        (false, 0_u32, 0.0, false, 0_u32)
+    };
+
+    let mut pc_upscaling_assets_dir = [0_i8; 1024];
+    if let Some(config_dir) = CONFIG_DIR.read().as_ref() {
+        let dir = alvr_overlay_server::upscaler_assets::vass_assets_dir(config_dir);
+        let dir_str = dir.to_string_lossy();
+        let cstr = CString::new(dir_str.as_ref()).unwrap_or_default();
+        let bytes = cstr.as_bytes_with_nul();
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr().cast(),
+                pc_upscaling_assets_dir.as_mut_ptr(),
+                bytes.len().min(1024),
+            );
+        }
+    }
+
     let (render_width, render_height, target_width, target_height, refresh_rate) =
         if let Some(n) = negotiated {
             (
@@ -177,6 +274,12 @@ fn make_settings(negotiated: Option<&ServerNegotiatedStreamingConfig>) -> Settin
         m_saturation: saturation,
         m_gamma: gamma,
         m_sharpening: sharpening,
+        m_enablePcUpscaling: enable_pc_upscaling,
+        m_pcUpscalingMethod: pc_upscaling_method,
+        m_pcUpscalingSharpness: pc_upscaling_sharpness,
+        m_pcUpscalingPoseJitter: pc_upscaling_pose_jitter,
+        m_pcUpscalingVassPath: pc_upscaling_vass_path,
+        m_pcUpscalingAssetsDir: pc_upscaling_assets_dir,
         m_codec: codec,
         m_h264Profile: h264_profile,
         m_use10bitEncoder: use_10bit_encoder,
@@ -273,6 +376,8 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                     DeinitializeStreaming();
                     *EYE_TRACKED_FOVEATION.lock() = None;
                     FOVEATION_CENTER_QUEUE.lock().clear();
+                    PC_UPSCALE_JITTER_ACTIVE.store(false, Ordering::Relaxed);
+                    PC_UPSCALE_JITTER_PHASE.store(0, Ordering::Relaxed);
                 },
                 ServerCoreEvent::Battery(info) => unsafe {
                     SetBattery(info.device_id, info.gauge_value, info.is_plugged)
@@ -323,7 +428,9 @@ fn spawn_event_loop(events_receiver: mpsc::Receiver<ServerCoreEvent>) {
                         let ffi_head_motion = if let Some(motion) =
                             context.get_device_motion(*HEAD_ID, poll_timestamp)
                         {
-                            let motion = motion.predict(poll_timestamp, target_timestamp);
+                            let mut motion = motion.predict(poll_timestamp, target_timestamp);
+                            motion.pose.orientation =
+                                apply_pc_upscale_pose_jitter(motion.pose.orientation);
 
                             let mut head_pose_queue_lock = HEAD_POSE_QUEUE.lock();
                             head_pose_queue_lock.push_back((poll_timestamp, motion.pose));
@@ -749,6 +856,30 @@ extern "C" fn report_present(timestamp_ns: u64, offset_ns: u64) {
     }
 }
 
+#[unsafe(export_name = "ReportPcUpscaleTimeMs")]
+extern "C" fn report_pc_upscale_time_ms(ms: f32) {
+    if let Some(context) = &*SERVER_CORE_CONTEXT.read() {
+        context.report_pc_upscale_time_ms(ms);
+    }
+}
+
+#[unsafe(export_name = "UpdatePcUpscaleJitterState")]
+extern "C" fn update_pc_upscale_jitter_state(
+    active: bool,
+    eye_width: u32,
+    eye_height: u32,
+    advance_phase: bool,
+) {
+    PC_UPSCALE_JITTER_ACTIVE.store(active, Ordering::Relaxed);
+    if active && eye_width > 0 && eye_height > 0 {
+        PC_UPSCALE_JITTER_EYE_W.store(eye_width, Ordering::Relaxed);
+        PC_UPSCALE_JITTER_EYE_H.store(eye_height, Ordering::Relaxed);
+        if advance_phase {
+            PC_UPSCALE_JITTER_PHASE.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+}
+
 #[cfg(windows)]
 fn sleep_precise(duration: Duration) {
     use std::cell::Cell;
@@ -956,6 +1087,7 @@ pub extern "C" fn initialize_runtime() {
             return;
         };
         let filesystem_layout = init_data.filesystem_layout;
+        *CONFIG_DIR.write() = Some(filesystem_layout.config_dir.clone());
 
         alvr_server_core::initialize_environment(filesystem_layout.clone());
 
