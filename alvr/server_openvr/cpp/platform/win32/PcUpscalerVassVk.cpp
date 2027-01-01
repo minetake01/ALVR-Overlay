@@ -1,3 +1,7 @@
+// Vulkan 1.3 neural temporal upscaler + AA backend for ALVR.
+// Implements a runtime-loaded (vulkan-1.dll) execution backend compatible with the
+// AmplifiedFrames kern_vk shader/model binary format (code/SPIR-V: MIT; VASS 1.3 weights:
+// FSL-1.1-MIT, downloaded on demand by the user and not bundled in this repository).
 #ifndef VK_NO_PROTOTYPES
 #define VK_NO_PROTOTYPES
 #endif
@@ -83,6 +87,7 @@ struct VkFn {
     PFN_vkCreateSemaphore CreateSemaphore = nullptr;
     PFN_vkDestroySemaphore DestroySemaphore = nullptr;
     PFN_vkGetSemaphoreCounterValue GetSemaphoreCounterValue = nullptr;
+    PFN_vkWaitSemaphores WaitSemaphores = nullptr;
     PFN_vkCreateQueryPool CreateQueryPool = nullptr;
     PFN_vkDestroyQueryPool DestroyQueryPool = nullptr;
     PFN_vkGetQueryPoolResults GetQueryPoolResults = nullptr;
@@ -181,6 +186,7 @@ struct VkFn {
         LOAD_D(CreateSemaphore)
         LOAD_D(DestroySemaphore)
         LOAD_D(GetSemaphoreCounterValue)
+        LOAD_D(WaitSemaphores)
         LOAD_D(CreateQueryPool)
         LOAD_D(DestroyQueryPool)
         LOAD_D(GetQueryPoolResults)
@@ -2058,6 +2064,19 @@ bool PcUpscalerVassVk::Process(
 
     try {
         const uint32_t slot = d.slotCursor;
+        if (d.slotSignalVal[slot] != 0) {
+            // Ensure this command buffer slot has completed on the GPU before resetting it.
+            VkSemaphoreWaitInfo wi{ VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO };
+            wi.semaphoreCount = 1;
+            wi.pSemaphores = &d.timelineSem;
+            wi.pValues = &d.slotSignalVal[slot];
+            VkResult wr = d.vk.fn.WaitSemaphores(d.vk.dev, &wi, 100'000'000ULL);
+            if (wr != VK_SUCCESS) {
+                Warn("[PcUpscalerVassVk] WaitSemaphores on slot %u returned %d", slot, (int)wr);
+                return false;
+            }
+            d.pollTimestamps();
+        }
         VkCommandBuffer cb = d.cbs[slot];
         VK_CHK(d.vk.fn.ResetCommandBuffer(cb, 0));
         VkCommandBufferBeginInfo bi{ VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };

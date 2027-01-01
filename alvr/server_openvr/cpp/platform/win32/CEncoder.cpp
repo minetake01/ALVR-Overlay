@@ -175,12 +175,18 @@ void CEncoder::Run() {
                 m_frameQueue.pop_front();
             }
 
-            m_videoEncoder->TransmitSlot(
-                frame.slot,
-                frame.presentationTime,
-                frame.targetTimestampNs,
-                m_scheduler.CheckIDRInsertion()
-            );
+            try {
+                m_videoEncoder->TransmitSlot(
+                    frame.slot,
+                    frame.presentationTime,
+                    frame.targetTimestampNs,
+                    m_scheduler.CheckIDRInsertion()
+                );
+            } catch (const std::exception& e) {
+                Error("CEncoder: TransmitSlot failed: %s\n", e.what());
+            } catch (...) {
+                Error("CEncoder: TransmitSlot failed with unknown exception.\n");
+            }
 
             {
                 std::lock_guard<std::mutex> lk(m_queueMutex);

@@ -1,3 +1,5 @@
+// D3D11 compute upscaler implementing FidelityFX FSR 1-style EASU (edge-adaptive spatial
+// upsampling) and RCAS (robust contrast-adaptive sharpening) algorithms (MIT).
 #include "PcUpscalerD3D11.h"
 
 #include "alvr_server/Logger.h"

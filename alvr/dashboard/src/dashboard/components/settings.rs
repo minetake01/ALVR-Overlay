@@ -6,13 +6,13 @@ use crate::dashboard::ServerRequest;
 use alvr_gui_common::{DisplayString, theme};
 use alvr_session::{SessionSettings, Settings};
 use eframe::egui::{Align, Frame, Grid, Layout, RichText, ScrollArea, Ui};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "windows")]
 use eframe::egui::ProgressBar;
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
 use serde_json as json;
 use settings_schema::SchemaNode;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "windows")]
 use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -25,7 +25,7 @@ use std::time::Instant;
 const DATA_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_COLUMN_SIZE: f32 = 300.0;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(target_os = "windows")]
 #[derive(Clone, Default)]
 struct VassDownloadUiState {
     downloading: bool,
@@ -53,9 +53,9 @@ pub struct SettingsTab {
     top_level_entries: Vec<TopLevelEntry>,
     session_settings_json: Option<json::Value>,
     last_update_instant: Instant,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "windows")]
     vass_config_dir: PathBuf,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "windows")]
     vass_download_state: Arc<Mutex<VassDownloadUiState>>,
 }
 
@@ -104,9 +104,9 @@ impl SettingsTab {
             top_level_entries,
             session_settings_json: None,
             last_update_instant: Instant::now(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(target_os = "windows")]
             vass_config_dir: crate::get_filesystem_layout().config_dir,
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(target_os = "windows")]
             vass_download_state: Arc::new(Mutex::new(VassDownloadUiState::default())),
         }
     }
@@ -241,7 +241,7 @@ impl SettingsTab {
                             }
                         });
 
-                    #[cfg(not(target_arch = "wasm32"))]
+                    #[cfg(target_os = "windows")]
                     if self.selected_top_tab_id == "video" {
                         ui.add_space(10.0);
                         self.vass_assets_ui(ui);
@@ -256,7 +256,7 @@ impl SettingsTab {
         requests
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "windows")]
     fn vass_assets_ui(&mut self, ui: &mut Ui) {
         use alvr_overlay_server::upscaler_assets::{
             VASS_RELEASE_TAG, delete_vass_assets, download_vass_assets, is_vass_installed,
@@ -272,7 +272,7 @@ impl SettingsTab {
             .show(ui, |ui| {
                 ui.heading("PC-side Neural Upscaler Assets (VASS 1.3)");
                 ui.label(
-                    "Optional model weights (FSL-1.1-MIT) and Vulkan SPIR-V shaders (MIT) from AmplifiedFrames. Only needed when PC-side upscaling method is set to VASS 1.3.",
+                    "Optional model weights (FSL-1.1-MIT, non-competing use) and precompiled Vulkan SPIR-V shaders (MIT) from AmplifiedFrames, verified by pinned SHA-256. Only needed when PC-side upscaling method is set to VASS 1.3.",
                 );
                 ui.add_space(4.0);
 
