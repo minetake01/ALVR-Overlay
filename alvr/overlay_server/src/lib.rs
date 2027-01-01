@@ -4,6 +4,7 @@ pub mod host_config;
 pub mod nal;
 pub mod runtime;
 pub mod traits;
+pub mod upscaler_assets;
 pub mod voice;
 
 #[cfg(windows)]

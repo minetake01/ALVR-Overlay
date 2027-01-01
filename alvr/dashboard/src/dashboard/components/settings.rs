@@ -6,16 +6,33 @@ use crate::dashboard::ServerRequest;
 use alvr_gui_common::{DisplayString, theme};
 use alvr_session::{SessionSettings, Settings};
 use eframe::egui::{Align, Frame, Grid, Layout, RichText, ScrollArea, Ui};
+#[cfg(not(target_arch = "wasm32"))]
+use eframe::egui::ProgressBar;
 #[cfg(target_arch = "wasm32")]
 use instant::Instant;
 use serde_json as json;
 use settings_schema::SchemaNode;
+#[cfg(not(target_arch = "wasm32"))]
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+};
 use std::time::Duration;
 #[cfg(not(target_arch = "wasm32"))]
 use std::time::Instant;
 
 const DATA_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 const MIN_COLUMN_SIZE: f32 = 300.0;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Default)]
+struct VassDownloadUiState {
+    downloading: bool,
+    progress: f32,
+    status_message: Option<String>,
+    error_message: Option<String>,
+}
 
 struct TopLevelEntry {
     id: DisplayString,
@@ -36,6 +53,10 @@ pub struct SettingsTab {
     top_level_entries: Vec<TopLevelEntry>,
     session_settings_json: Option<json::Value>,
     last_update_instant: Instant,
+    #[cfg(not(target_arch = "wasm32"))]
+    vass_config_dir: PathBuf,
+    #[cfg(not(target_arch = "wasm32"))]
+    vass_download_state: Arc<Mutex<VassDownloadUiState>>,
 }
 
 impl SettingsTab {
@@ -83,6 +104,10 @@ impl SettingsTab {
             top_level_entries,
             session_settings_json: None,
             last_update_instant: Instant::now(),
+            #[cfg(not(target_arch = "wasm32"))]
+            vass_config_dir: crate::get_filesystem_layout().config_dir,
+            #[cfg(not(target_arch = "wasm32"))]
+            vass_download_state: Arc::new(Mutex::new(VassDownloadUiState::default())),
         }
     }
 
@@ -214,7 +239,13 @@ impl SettingsTab {
 
                                 ui.end_row();
                             }
-                        })
+                        });
+
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if self.selected_top_tab_id == "video" {
+                        ui.add_space(10.0);
+                        self.vass_assets_ui(ui);
+                    }
                 });
         }
 
@@ -223,5 +254,125 @@ impl SettingsTab {
         }
 
         requests
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn vass_assets_ui(&mut self, ui: &mut Ui) {
+        use alvr_overlay_server::upscaler_assets::{
+            VASS_RELEASE_TAG, delete_vass_assets, download_vass_assets, is_vass_installed,
+            vass_assets_dir,
+        };
+
+        let installed = is_vass_installed(&self.vass_config_dir);
+        let state_snapshot = self.vass_download_state.lock().unwrap().clone();
+
+        Frame::group(ui.style())
+            .fill(theme::DARKER_BG)
+            .inner_margin(theme::FRAME_PADDING)
+            .show(ui, |ui| {
+                ui.heading("PC-side Neural Upscaler Assets (VASS 1.3)");
+                ui.label(
+                    "Optional model weights (FSL-1.1-MIT) and Vulkan SPIR-V shaders (MIT) from AmplifiedFrames. Only needed when PC-side upscaling method is set to VASS 1.3.",
+                );
+                ui.add_space(4.0);
+
+                ui.horizontal(|ui| {
+                    let status_text = if state_snapshot.downloading {
+                        "Status: Downloading & verifying SHA-256..."
+                    } else if installed {
+                        "Status: Installed and verified"
+                    } else {
+                        "Status: Not installed"
+                    };
+                    ui.label(RichText::new(status_text).strong());
+                    ui.label(format!(
+                        "({} • {})",
+                        VASS_RELEASE_TAG,
+                        vass_assets_dir(&self.vass_config_dir).display()
+                    ));
+                });
+
+                if state_snapshot.downloading {
+                    ui.add_space(4.0);
+                    ui.add(
+                        ProgressBar::new(state_snapshot.progress)
+                            .show_percentage()
+                            .animate(true),
+                    );
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+
+                if let Some(msg) = &state_snapshot.status_message {
+                    ui.colored_label(theme::OK_GREEN, msg);
+                }
+                if let Some(err) = &state_snapshot.error_message {
+                    ui.colored_label(theme::KO_RED, err);
+                }
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let dl_label = if installed {
+                        "Re-download VASS 1.3"
+                    } else {
+                        "Download VASS 1.3 (~30 MB archive -> ~6 MB extracted)"
+                    };
+                    if ui
+                        .add_enabled(!state_snapshot.downloading, eframe::egui::Button::new(dl_label))
+                        .clicked()
+                    {
+                        let config_dir = self.vass_config_dir.clone();
+                        let state = Arc::clone(&self.vass_download_state);
+                        {
+                            let mut guard = state.lock().unwrap();
+                            guard.downloading = true;
+                            guard.progress = 0.0;
+                            guard.status_message = None;
+                            guard.error_message = None;
+                        }
+                        thread::spawn(move || {
+                            let res = download_vass_assets(&config_dir, |p| {
+                                if let Ok(mut g) = state.lock() {
+                                    g.progress = p;
+                                }
+                            });
+                            if let Ok(mut g) = state.lock() {
+                                g.downloading = false;
+                                match res {
+                                    Ok(()) => {
+                                        g.progress = 1.0;
+                                        g.status_message = Some(
+                                            "VASS 1.3 installed and verified. Restart SteamVR if currently streaming.".into(),
+                                        );
+                                        g.error_message = None;
+                                    }
+                                    Err(e) => {
+                                        g.error_message = Some(format!("Download failed: {e:#}"));
+                                    }
+                                }
+                            }
+                        });
+                    }
+
+                    if installed
+                        && ui
+                            .add_enabled(
+                                !state_snapshot.downloading,
+                                eframe::egui::Button::new("Delete VASS 1.3"),
+                            )
+                            .clicked()
+                    {
+                        let mut guard = self.vass_download_state.lock().unwrap();
+                        match delete_vass_assets(&self.vass_config_dir) {
+                            Ok(()) => {
+                                guard.status_message = Some("VASS 1.3 assets removed.".into());
+                                guard.error_message = None;
+                            }
+                            Err(e) => {
+                                guard.error_message = Some(format!("Delete failed: {e:#}"));
+                            }
+                        }
+                    }
+                });
+            });
     }
 }
