@@ -84,6 +84,12 @@ const ALLOWED_CLIENT_EXE: &str = "vrserver.exe";
 const MAX_MESSAGE_BYTES: usize = 1 << 20;
 const CONFIG_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Increase whenever [`HelperMessage`] or a type it contains changes. A helper left running from
+/// another build drops the connection, and input with it, on messages it does not know. With the
+/// version in the pipe name it is not found at all: input is injected locally and the Dashboard
+/// starts the matching helper.
+const PROTOCOL_VERSION: u32 = 2;
+
 #[derive(Serialize, Deserialize, Debug)]
 pub enum HelperMessage {
     Pointer {
@@ -104,7 +110,10 @@ fn current_session_id() -> u32 {
 
 /// Per Windows session pipe name so helpers of different logged-on users never collide.
 fn pipe_name() -> String {
-    format!(r"\\.\pipe\alvr_overlay_input_helper_s{}", current_session_id())
+    format!(
+        r"\\.\pipe\alvr_overlay_input_helper_v{PROTOCOL_VERSION}_s{}",
+        current_session_id()
+    )
 }
 
 fn process_image_path(pid: u32) -> Result<PathBuf> {
